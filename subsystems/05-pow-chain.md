@@ -13,7 +13,7 @@ How a block proves it cost real-world work, how the network adjusts difficulty, 
 - `src/chain.h` / `chain.cpp` — `CBlockIndex` (per-block in-memory record), `CChain` (active-chain vector), `GetBlockProof`.
 - `src/chainparams.h` / `chainparams.cpp` — `CChainParams` bundling consensus params + network magic + DNS seeds + checkpoints.
 - `src/chainparamsbase.h` / `chainparamsbase.cpp` — base-58/bech32 prefixes, ports, datadir suffix.
-- `src/kernel/chainparams.{h,cpp}` — alternate consensus-only chainparams used by libbitcoinkernel (see doc 16).
+- `src/kernel/chainparams.{h,cpp}` — consensus-only subset of chainparams in Core's source tree (just the params, no DNS seeds or messaging). The Lisp impl mirrors this split: a `consensus-params` struct and a separate `chain-network-info` struct.
 - `src/chainparamsseeds.h` — hard-coded IP seeds.
 - `src/signet.{h,cpp}` — signet-specific PoW challenge handling.
 - `src/util/check.h` — `Assume`/`Assert` macros used throughout.
@@ -190,6 +190,205 @@ Bitcoin Core uses two distinct 256-bit types:
 Conversion: `UintToArith256(uint256)` and `ArithToUint256(arith_uint256)`.
 
 The separation is enforced because mixing byte-views and arithmetic-views is a frequent porting bug. A Lisp port should follow the same discipline (don't use a bignum integer to represent a hash that you also compare byte-wise).
+
+## Algorithms (Lisp pseudocode)
+
+### nBits encoding/decoding
+
+```lisp
+(defun derive-target (nbits pow-limit)
+  "Convert an nBits compact-encoded target to a 256-bit integer.
+   Returns NIL if the encoding is invalid (sign bit set, mantissa = 0,
+   or target > pow-limit)."
+  (let* ((exp (ash nbits -24))                 ; high byte
+         (mantissa (logand nbits #x007fffff))
+         (sign-bit (logand nbits #x00800000)))
+    (cond
+      ((not (zerop sign-bit))                  nil)   ; sign bit invalid
+      ((and (zerop mantissa) (not (zerop nbits)))
+                                                nil)   ; zero mantissa with nonzero nbits
+      (t (let ((target (if (<= exp 3)
+                           (ash mantissa (* -8 (- 3 exp)))
+                           (ash mantissa (* 8 (- exp 3))))))
+           (cond
+             ((zerop target) nil)
+             ((> target (uint256->arith pow-limit)) nil)
+             (t target)))))))
+
+(defun encode-target (target)
+  "Inverse of DERIVE-TARGET; produces the canonical compact-encoded nBits."
+  (when (zerop target) (return-from encode-target 0))
+  (let* ((nbytes (ceiling (integer-length target) 8))
+         (mantissa (if (<= nbytes 3)
+                       (ash target (* 8 (- 3 nbytes)))
+                       (ash target (* -8 (- nbytes 3))))))
+    ;; If the high bit is set, mantissa is "negative" — bump exp by 1
+    ;; and shift mantissa down 8 bits so the sign bit stays clear.
+    (when (logtest mantissa #x800000)
+      (setf mantissa (ash mantissa -8))
+      (incf nbytes))
+    (logior (ash nbytes 24) (logand mantissa #x007fffff))))
+```
+
+### CheckProofOfWork
+
+```lisp
+(defun check-proof-of-work (block-hash nbits params)
+  (let ((target (derive-target nbits (consensus-params-pow-limit params))))
+    (and target
+         (<= (uint256-le->integer block-hash) target))))
+```
+
+Note: `uint256-le->integer` interprets the 32-byte hash bytes in *little-endian* order. The block's wire hash and the on-disk hash use the same byte order; only human display reverses.
+
+### Difficulty retarget
+
+```lisp
+(defconstant +retarget-window-clamp+ 4)
+
+(defun calculate-next-work-required (last-index first-block-time params)
+  "Implements Bitcoin's 2016-block retarget. LAST-INDEX is the parent of
+   the block being computed; FIRST-BLOCK-TIME is the nTime of the block
+   2016 back from LAST-INDEX (note the Satoshi off-by-one — the actual
+   window covers only 2015 inter-block intervals)."
+  (let* ((actual (- (cblockindex-time last-index) first-block-time))
+         (expected (consensus-params-pow-target-timespan params))
+         ;; Clamp ±factor 4.
+         (clamped (clamp actual
+                         (/ expected +retarget-window-clamp+)
+                         (* expected +retarget-window-clamp+)))
+         (old-target (derive-target (cblockindex-nbits last-index)
+                                    (consensus-params-pow-limit params)))
+         (new-target (floor (* old-target clamped) expected))
+         (pow-limit (uint256->arith (consensus-params-pow-limit params))))
+    (encode-target (min new-target pow-limit))))
+
+(defun get-next-work-required (last-index pblock params)
+  "Top-level: chooses between retarget, no-retarget, min-difficulty exception."
+  (cond
+    ((zerop (mod (1+ (cblockindex-height last-index))
+                 (consensus-params-difficulty-adjustment-interval params)))
+     (let* ((first-height
+              (- (cblockindex-height last-index)
+                 (1- (consensus-params-difficulty-adjustment-interval params))))
+            (first-index (block-at-height first-height)))
+       (calculate-next-work-required last-index
+                                     (cblockindex-time first-index)
+                                     params)))
+    ((consensus-params-pow-no-retargeting params)
+     (cblockindex-nbits last-index))            ; regtest
+    ((and (consensus-params-pow-allow-min-difficulty-blocks params)
+          (> (cblockheader-time pblock)
+             (+ (cblockindex-time last-index)
+                (* 2 (consensus-params-pow-target-spacing params)))))
+     ;; Testnet min-difficulty exception.
+     (encode-target
+       (uint256->arith (consensus-params-pow-limit params))))
+    (t (cblockindex-nbits last-index))))
+```
+
+### BIP94 timewarp check
+
+```lisp
+(defun check-bip94-timewarp (header parent-period-last params)
+  "First block of a retarget period must have nTime ≥ parent-period-last.nTime
+   - MAX_TIMEWARP. Applied only on retarget boundaries."
+  (let ((diff (- (cblockindex-time parent-period-last)
+                 (cblockheader-time header))))
+    (<= diff +max-timewarp+)))                  ; 600 s
+```
+
+### MTP (Median Time Past)
+
+```lisp
+(defun median-time-past (index)
+  "Median of the last 11 block timestamps including INDEX itself.
+   Returns 0 for nil INDEX."
+  (when (null index) (return-from median-time-past 0))
+  (let ((times '())
+        (walk index)
+        (n 0))
+    (loop while (and walk (< n 11)) do
+      (push (cblockindex-time walk) times)
+      (incf n)
+      (setf walk (cblockindex-prev walk)))
+    (median (sort times #'<))))
+```
+
+### Skip-list pointer for `GetAncestor`
+
+```lisp
+(defun get-skip-height (height)
+  "Compute the height to set as 'pskip' for the node at HEIGHT.
+   The skip backjumps by a power-of-two distance to make GetAncestor O(log H)."
+  (cond
+    ((zerop height) 0)
+    ((evenp height) (logand (1- height) height))  ; clear lowest set bit
+    (t              (logand (1- (- height 1)) (- height 1)))))
+
+(defun get-ancestor (index target-height)
+  "Walk parent / skip pointers to reach TARGET-HEIGHT in O(log)."
+  (when (or (null index)
+            (> target-height (cblockindex-height index))
+            (< target-height 0))
+    (return-from get-ancestor nil))
+  (loop while (> (cblockindex-height index) target-height) do
+    (let* ((skip   (cblockindex-skip index))
+           (skip-h (and skip (cblockindex-height skip)))
+           (height-step (cblockindex-height-skip-step
+                          (cblockindex-height index)
+                          target-height)))
+      (if (and skip (>= skip-h target-height)
+               (or (> skip-h (1- height-step))
+                   (= height-step target-height)))
+          (setf index skip)
+          (setf index (cblockindex-prev index)))))
+  index)
+```
+
+### Chain work (`get-block-proof`)
+
+```lisp
+(defun get-block-proof (nbits pow-limit)
+  "Cumulative 'work' for a block. Higher target = lower work, so we use
+   2^256 / (target + 1). +1 avoids the 'target = 2^256-1' boundary."
+  (let ((target (derive-target nbits pow-limit)))
+    (if (null target) 0
+        (floor (expt 2 256) (1+ target)))))
+```
+
+`nChainWork` for a `CBlockIndex` is the sum of `get-block-proof` for itself and all ancestors. Stored as an `arith-uint256` (a bignum in CL) — can exceed 2^96 on mainnet.
+
+## Edge cases (explicit enumeration)
+
+1. **`nBits` with sign bit set**: invalid. `derive-target` returns nil.
+2. **`nBits` with zero mantissa but nonzero exponent**: invalid.
+3. **`nBits` decoding to a target above `pow_limit`**: invalid even if the encoding is well-formed.
+4. **Off-by-one retarget window**: the 2016 blocks of a retarget period span only 2015 inter-block intervals (Satoshi's mistake, preserved). The `first-block-time` is taken from the block 2015 back, not 2016 back. **Verify with the historical mainnet retargets** — first three retargets (post-genesis) are easy to recompute from public data.
+5. **Difficulty clamp ±4**: actual_timespan is clamped to [expected/4, expected*4] *before* the multiplication. A naïve impl that clamps the resulting target also passes most tests but produces different numbers on extreme inputs.
+6. **Testnet min-difficulty rule**: triggers on `block.nTime > parent.nTime + 2*target_spacing`. *During* a retarget, the difficulty resets to `pow_limit` for the next block then re-engages prior difficulty. Tricky on testnet replays.
+7. **Regtest no-retarget**: difficulty always equals `pow_limit`. `get-next-work-required` just returns the parent's nBits.
+8. **Block timestamp upper bound**: `nTime ≤ network_adjusted_time + 2h`. This is *not* MTP. Critical: don't substitute MTP here.
+9. **Block timestamp lower bound**: `nTime > MTP(parent)`. Strict, not ≥.
+10. **BIP94 only fires on retarget boundary**: don't apply to mid-period blocks (no-op).
+11. **MTP for a chain shorter than 11 blocks**: median of available; at genesis returns 0 (some impls return -inf or signal — Core returns 0; we follow).
+12. **Block hash byte order**: the 32-byte SHA256d output is compared as a little-endian integer to the target. The "leading zeros" you see in mainnet block hashes (`000000...`) are at the *end* of the byte vector in memory.
+13. **`nChainWork` on a chain with a 0-work block**: impossible (block can't pass PoW with target ≥ 2^256 - 1 → work 0). But pre-validation code paths may compute `get-block-proof` on a header that hasn't been validated; handle gracefully.
+14. **Genesis block's `nChainWork`**: equal to `get-block-proof(genesis.nbits)`. Some impls start the cumulative sum at 0 + genesis-work; some start at genesis-work directly. Either convention is fine as long as comparisons are consistent.
+15. **`PermittedDifficultyTransition` is advisory, not consensus-equivalent**: a header that passes the permitted-transition check may still be rejected by full validation; one that fails is definitely invalid.
+16. **Signet replaces PoW with a signed challenge**: `CheckProofOfWork` must dispatch on `params.signet_challenge` and verify a signature against the witness commitment in addition to (or instead of) the work check.
+
+## Test corpus
+
+| Source | What |
+|--------|------|
+| Mainnet retargets at heights 2016, 4032, 6048, … | Recompute `calculate-next-work-required` and assert match. The off-by-one is easiest to catch here. |
+| Genesis block hash | SHA256d of the 80-byte genesis header must equal `000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f`. |
+| BIP94 unit test (Core's `pow_tests.cpp`) | Reuse the input scenarios. |
+| Block 1 timestamp | nTime > MTP(genesis); easy. |
+| Testnet min-difficulty edges | Heights where the 20-min timeout fires. |
+| Property test | `derive-target` then `encode-target` round-trips for all valid nBits values, and rejects all sign-bit-set values. |
+| RPC diff | `getdifficulty`, `getblockchaininfo.bits`, `getblockheader.bits` across Lisp and Core for any block. |
 
 ## Invariants & assumptions
 

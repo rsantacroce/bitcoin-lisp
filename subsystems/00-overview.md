@@ -160,8 +160,50 @@ Bitcoin Core uses Clang Thread Safety Annotations (`GUARDED_BY`, `EXCLUSIVE_LOCK
 - **Hot loops.** Block validation iterates over every input × every script op. Use `(declare (optimize (speed 3) (safety 0)))` after thorough testing; prefer `simple-array` over generic vectors.
 - **FFI.** Treat libsecp256k1 as a black box behind FFI; reimplementing curve math is out of scope and is a security/correctness risk. LevelDB FFI is reasonable for chainstate/blockindex DBs unless you choose a different store.
 
+## Dependencies and trust boundary (cross-cutting)
+
+The Lisp implementation is **independent of `libbitcoinkernel`**. The two external dependencies are:
+
+- **`libsecp256k1`** (via CFFI) — ECDSA + Schnorr + ellswift. Reason: pure-CL ECC cannot be made reliably constant-time. See doc 02 for the FFI sketch.
+- **`LevelDB`** (via CFFI) — chainstate + block-index DBs. Reason: on-disk compatibility with an existing Bitcoin Core data dir is invaluable during bring-up. Can be swapped later for a CL-native KV.
+
+All other consensus-critical code lives in pure CL: hashing, serialization, script VM, validation engine, P2P, mempool, RPC.
+
+## Testing strategy (cross-cutting)
+
+Because we don't FFI to libbitcoinkernel, differential testing is out-of-process. The plan, referenced by every subsystem doc:
+
+```
+Lisp-impl                Bitcoin Core (bitcoind, regtest)
+   |                              |
+   | ---- shared P2P link ----    |
+   | (or replay from blk*.dat) -- |
+   |                              |
+   v                              v
+ chainstate                  chainstate
+ (Lisp's UTXO)                (Core's UTXO)
+   |                              |
+   +-----------+   +--------------+
+               v   v
+            diff harness:
+              gettxoutsetinfo.hash_serialized_3
+              getblockchaininfo.bestblockhash, work, mediantime
+              getrawmempool (when relevant)
+              getrawtransaction <txid> (consensus-level fields)
+```
+
+Layers:
+
+1. **Static JSON vectors** from `src/test/data/` + published BIP vectors (unit-test scale).
+2. **Regtest co-sim** — controlled scenarios, fast iteration.
+3. **Mainnet historical replay** — catches BIP30/BIP66/etc. activation-boundary bugs (slow, in CI).
+4. **Property tests** — round-trip every serialization; reorg-invariance; idempotence of `ProcessNewBlock`.
+5. **Grammar fuzzing** — generate adversarial tx/block/script inputs, compare divergence.
+
+Each subsystem doc enumerates the test inputs that exercise its surface.
+
 ## Open questions for the overview pass
 
-- Whether to model `cs_main` as a global SBCL `bordeaux-threads` mutex or to redesign with an actor/queue model. The latter is more idiomatic but harder to verify against the C++ semantics.
-- Whether to consume the C `libbitcoinkernel` as an oracle during early Lisp development (compare every validation result byte-for-byte) — this would massively de-risk porting. See doc 16.
-- Pruning vs. archival mode — decide which is the initial reimplementation target.
+- Whether to model `cs_main` as a global SBCL `bordeaux-threads` mutex or to redesign with an actor/queue model (single validation thread consuming a message queue). The actor model is more idiomatic in CL and eliminates lock-ordering bugs; the cost is rewriting Core's invariants in queue-message form. Tentative: actor model, since the cross-implementation diff harness gives us strong end-to-end checks against Core's behavior anyway.
+- Pruning vs. archival mode — decide which is the initial reimplementation target. Archival is simpler; pruning adds "what files do I have" complexity. Tentative: archival.
+- Whether the Lisp node, once stable, advertises itself as a peer to the network (`/Satoshi:.../` vs `/BitcoinLisp:.../`). Cosmetic but worth committing on day 1 so monitoring tools recognize it.

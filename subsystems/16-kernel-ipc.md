@@ -1,206 +1,222 @@
-# 16 — Kernel & IPC boundary
+# 16 — Consensus-boundary design (lessons from libbitcoinkernel)
 
-> Status: skeleton.
+> Status: rewritten — this doc no longer describes consuming libbitcoinkernel. It distills the *design lessons* from Core's kernel-extraction effort and codifies the analogous boundary inside the Lisp implementation.
 
 ## Purpose
 
-Two related-but-distinct features:
+The Lisp implementation does not link, FFI, or otherwise consume `libbitcoinkernel`. The kernel exists in this codebase as a *reference point*: it tells us where Bitcoin Core has drawn the consensus/non-consensus boundary after years of effort. We mirror that boundary in our own package structure so that:
 
-1. **libbitcoinkernel** (`src/kernel/`) — an in-progress effort to extract Bitcoin Core's consensus-critical code into a reusable, C-API'd library. Other software can validate blocks/scripts/transactions against the *exact* Core consensus implementation without linking the whole node. For a Lisp reimplementation, this is the **gold-standard oracle**: every validation decision in the Lisp impl can be cross-checked against libbitcoinkernel.
+1. The **consensus surface** is small, self-contained, and identifiable — a prerequisite for the later formal-verification pass.
+2. Tests can exercise consensus paths without standing up the full P2P/RPC stack.
+3. Non-consensus subsystems (mempool, P2P, RPC, indexes) can change independently without risking a chain split.
 
-2. **Multiprocess Bitcoin** (`src/ipc/`, `src/interfaces/`) — splitting the monolithic `bitcoind` into separate processes (`bitcoin-node`, `bitcoin-gui`, `bitcoin-wallet`) communicating over Cap'n Proto IPC. This isolates wallet code from node code, allows independent restarts, and is a stepping-stone toward future architectures.
+This doc enumerates Core's kernel scope, justifies the boundary, and lays out the equivalent Lisp package structure.
 
-These two are independent: libbitcoinkernel is a library boundary; multiprocess is a process boundary. They share the `interfaces::` abstractions.
+## Reference: Core's libbitcoinkernel scope
 
-## Source roots
+Bitcoin Core's `src/kernel/` plus selectively-copied parts of `src/consensus/`, `src/script/`, `src/primitives/`, `src/pow.*`, `src/coins.*`, `src/validation.cpp`, and bits of `src/node/` constitute the library that gets shipped as `libbitcoinkernel`. The header `src/kernel/bitcoinkernel.h` defines the C API exposed to consumers.
 
-### libbitcoinkernel
-- `src/kernel/bitcoinkernel.h` / `bitcoinkernel.cpp` — the C API surface.
-- `src/kernel/bitcoinkernel_wrapper.h` — C++ RAII helpers around the C API.
-- `src/kernel/` (rest) — the C++ types reachable from the kernel: `Chainstate`, `ChainstateManager`, validation, but **not** P2P / RPC / wallet / GUI.
-- `src/bitcoin-chainstate.cpp` — a small example consumer.
-- `libbitcoinkernel.pc.in` — pkg-config template; installed shared library.
+What's IN:
+- Block & transaction primitives (serialization, hashing).
+- Script interpreter (`EvalScript`, `VerifyScript`).
+- All consensus rules (`CheckTransaction`, `CheckTxInputs`, sigop counting, BIP9 versionbits, etc.).
+- Block validation engine (`ConnectBlock`, `DisconnectBlock`, `ActivateBestChain`, `ChainstateManager`).
+- UTXO database (`CCoinsView*`).
+- Block storage (block files, undo files, block-index DB).
+- libsecp256k1 (vendored).
 
-### Multiprocess
-- `src/interfaces/` — abstract interfaces (`Node`, `Chain`, `Wallet`, `Handler`, `Mining`, `Ipc`, `Echo`).
-- `src/ipc/` — IPC machinery:
-  - `capnp/` — `.capnp` schema definitions for each interface.
-  - `libmultiprocess/` — vendored upstream (a generic Cap'n Proto-to-C++ bridge).
-  - `process.{h,cpp}` — spawn/communicate with child processes.
-  - `protocol.h` — protocol wrappers.
-  - `interfaces.cpp` — `interfaces::Ipc` implementation.
-- `src/bitcoin.cpp` — the dispatcher (`bitcoin -m node ...`).
-- `src/init/` — init flavors for monolithic vs multiprocess.
-- `doc/multiprocess.md`, `doc/design/multiprocess.md` — docs.
-
-## Consensus-criticality
-
-**libbitcoinkernel**: critical (it *is* the consensus path).
-**Multiprocess**: non-critical (just process structure).
-
-## libbitcoinkernel — what's in scope
-
-From `bitcoinkernel.h` documentation, the API exposes:
-
-| Capability | Purpose |
-|------------|---------|
-| `kernel_context_create` / destroy | Long-lived state container. |
-| Chainstate loading | Open block & chainstate DBs. |
-| Block validation | Validate a serialized block against the loaded chainstate. |
-| Script verification | Run script consensus checks standalone. |
-| Block index iteration | Walk known headers. |
-| Read block/undo from disk | Access existing data. |
-| Notification callbacks | Receive validation events. |
-
-What's **out of scope** for kernel:
-- P2P / `net.cpp` / `net_processing.cpp`.
+What's OUT:
+- P2P (`src/net*`, `src/net_processing*`).
+- Mempool (`src/txmempool*`, `src/policy/*`).
 - RPC / REST / ZMQ.
-- Wallet.
-- Qt GUI.
-- Mempool (currently — there's discussion about including it).
-- Indexes.
+- Wallet, Qt GUI.
+- Indexes (`src/index/*`).
+- Multiprocess machinery (`src/ipc/*`).
 
-The kernel is designed to be embeddable in non-C++ codebases (Rust bindings exist; Python bindings via cffi are reasonable; **a Common Lisp binding is a perfect fit**).
+The cut is principled: **what an honest node MUST agree on to follow the same chain as the network** is IN; **operational choices that may differ across implementations or releases without consensus impact** are OUT.
 
-### API style
+## Why we don't consume libbitcoinkernel
 
-C ABI with opaque handles:
+The original draft of this project considered libbitcoinkernel as an FFI dep for differential testing. We rejected this for several reasons:
 
-```c
-kernel_Context* kernel_context_create(const kernel_ContextOptions* opts);
-void kernel_context_destroy(kernel_Context*);
+1. **API stability**: the header itself says "expect breaking changes." Pinning to a SHA buys time but doesn't solve the problem.
+2. **Goal alignment**: a Lisp reimplementation with the kernel embedded isn't really independent. The formal-verification goal in particular requires that *every* consensus decision be expressible in the Lisp source — a black-box C library defeats that.
+3. **Diff harness is sufficient**: the out-of-process RPC + chainstate-hash diff approach (doc 00, doc 08) gives us the same regression protection without the linking complexity.
+4. **Build surface**: building libbitcoinkernel requires a C++ toolchain, Cap'n Proto for some configurations, depends tree integration. Adding this to the Lisp build chain is friction we don't need.
 
-kernel_BlockValidationResult kernel_chainstate_manager_process_block(
-    kernel_ChainstateManager* chainman,
-    const kernel_Block* block);
-```
+The kernel remains an excellent reference *as source*: when we're unsure what's "really" consensus, the answer is "if it's pulled into libbitcoinkernel's build, it is."
 
-Errors are status codes; output-pointer parameters carry detail.
+## The Lisp implementation's package boundary
 
-### Pointer ownership
-
-Documented in the header preamble: pointers returned by `*_create` must be `*_destroy`'d by the user. Pointers passed in are not retained beyond the call.
-
-### Headers stability
-
-Currently **unstable** — breaking changes expected. The header itself notes this. Not yet shipped in releases.
-
-## Multiprocess architecture
+We mirror Core's kernel/non-kernel split as a Common Lisp package structure. Each package has its own ASDF system; the consensus package transitively depends only on its own files plus libsecp256k1 and LevelDB FFI.
 
 ```
-            +--------------+
-            | bitcoin -m   |   (the dispatcher)
-            +------+-------+
-                   |
-        spawns one of:
-                   |
-   +---------------+----------------+
-   |                                |
-   v                                v
-+----------+                  +-------------+
-| bitcoin- |                  | bitcoin-gui |
-|   node   | <-- Cap'n Proto--+             |
-+----+-----+                  +-------------+
-     |
-     | spawns:
-     v
-+--------------+
-| bitcoin-     |
-|   wallet     |
-+--------------+
++----------------------------------------------------+
+| :bitcoin-lisp/consensus  ← THE CONSENSUS PACKAGE   |
+|                                                    |
+|   primitives, hashing, serialization               |
+|   script interpreter, sighash variants             |
+|   consensus rules, sigop counting, versionbits     |
+|   PoW, chain params                                |
+|   UTXO + coins-view                                |
+|   block storage (formats + LevelDB FFI)            |
+|   validation engine (ConnectBlock/DisconnectBlock) |
+|                                                    |
+|   Public API: process-block, verify-tx,            |
+|               verify-script, gettxoutsetinfo-hash  |
++----------------------------------------------------+
+                          ↑
+                          | depends on
+                          |
++----------------------------------------------------+
+| :bitcoin-lisp/mempool  (policy, RBF, packages)     |
+| :bitcoin-lisp/p2p      (net + net-processing)      |
+| :bitcoin-lisp/index    (txindex, coinstats, ...)   |
+| :bitcoin-lisp/rpc      (JSON-RPC, REST, ZMQ)       |
+| :bitcoin-lisp/node     (orchestration; AppInit)    |
++----------------------------------------------------+
 ```
 
-(Today's state: only `bitcoin-node` is wired up as a separate process; wallet and GUI live in the same process for most setups but the infrastructure supports separation.)
+### Rules of the consensus package
 
-### Cap'n Proto
+1. **No outbound dependency on the other packages.** `:bitcoin-lisp/consensus` can be loaded standalone and used by the test harness or any embedding tool.
+2. **No I/O outside LevelDB / block files.** Logging is acceptable. RPC, sockets, ZMQ are not.
+3. **Strictly typed boundaries.** Every public function takes a `node-context` (or smaller subsumer like `consensus-context`) plus immutable inputs (blocks, txs, hashes) and returns either a value or a typed condition. No globals.
+4. **Determinism.** Same inputs → same outputs, byte-exact. No hash-table iteration order in the public API; no GC-observable state.
+5. **No `defmethod` polymorphism on consensus inputs.** Plain functions; CLOS may appear in non-consensus packages for I/O abstraction.
 
-Each `interfaces::` C++ interface has a corresponding `.capnp` schema. `libmultiprocess` generates the boilerplate to:
-- Marshal C++ calls into Cap'n Proto messages.
-- Send over a Unix-domain socket.
-- Unmarshal in the other process.
-- Apply to a local impl.
+### Public API surface (sketch)
 
-Bidirectional: the node can also call into wallet, e.g. for tx signing.
+```lisp
+(defpackage :bitcoin-lisp/consensus
+  (:use :cl)
+  (:export
+   ;; Bootstrap
+   #:make-consensus-context
+   #:open-chainstate
+   #:close-chainstate
+   ;; Block ingestion
+   #:process-block               ; called by P2P, RPC submitblock, reindex
+   #:process-headers
+   ;; Queries
+   #:get-tip
+   #:get-block-index
+   #:lookup-block
+   #:lookup-coin
+   #:gettxoutsetinfo-hash        ; canonical hash for differential testing
+   ;; Script-level
+   #:verify-script
+   #:signature-hash-legacy
+   #:signature-hash-bip143
+   #:signature-hash-taproot
+   ;; Conditions
+   #:consensus-error
+   #:bad-pow
+   #:bad-merkle-root
+   ;; ... etc
+   ))
+```
 
-### Why
+This is the surface a P2P-less test harness (or a future formal-verification entry point) drives directly. The `process-block` entry point is the consensus-only equivalent of Bitcoin Core's `ChainstateManager::ProcessNewBlock` minus mempool side effects.
 
-Long-term goals:
-- Process-level isolation (a buggy wallet doesn't crash the node).
-- Independent restarts.
-- Future: node and wallet on different machines.
-- Memory safety: the wallet process can run with reduced privileges (seccomp, dropped capabilities) without affecting node performance.
+### Validate-only test mode
 
-## `interfaces::` abstractions
+```lisp
+(defun validate-block-only (block view params)
+  "A pure consensus check: given a VIEW (a CCoinsViewCache) at the right tip,
+   would BLOCK be valid? Returns (VALUES OK ERR). Does NOT mutate VIEW.
+   This is the entry point for replaying mainnet history without booting P2P."
+  (let ((temp-view (make-overlay view)))           ; no-op on flush
+    (multiple-value-bind (ok err) (check-block block params)
+      (unless ok (return-from validate-block-only (values nil err))))
+    ;; ConnectBlock without persistent side effects.
+    (multiple-value-bind (ok err _) (connect-block-readonly block temp-view params)
+      (declare (ignore _))
+      (values ok err))))
+```
 
-Pin: `src/interfaces/*.h`. Each subsystem has an abstract interface so callers don't see the implementation:
+This is the foundation for:
+- Replaying `src/test/data/tx_valid.json` style vectors.
+- Replaying mainnet `blk*.dat` from a Core data dir for differential testing.
+- The future formal-verification harness, which can prove `validate-block-only` matches a specification.
 
-| Interface | Purpose |
-|-----------|---------|
-| `interfaces::Chain` | Wallet's view of the chain (height, isInMainChain, find ancestor). |
-| `interfaces::Node` | UI's view of the node (startShutdown, getNetworkInfo). |
-| `interfaces::Wallet` | Node's view of wallets (createTx, etc.). |
-| `interfaces::Mining` | Mining-pool tools' view (block templates). |
-| `interfaces::Handler` | A subscription that can be cancelled. |
-| `interfaces::Init` | Bootstrap factory. |
-| `interfaces::Ipc` | IPC plumbing. |
+## How Core's `interfaces::` patterns translate
 
-These exist independently of multiprocess: in monolithic mode, the impls are C++ classes in the same process; in multiprocess mode, they're Cap'n Proto proxies.
+Core's `src/interfaces/` defines abstract C++ interfaces (`Chain`, `Node`, `Wallet`, `Mining`, `Handler`) so callers don't depend on concrete classes. The Lisp impl borrows the *pattern* but realizes it as CLOS generic functions:
 
-A Lisp port can mirror this by defining CL protocols for each interface, then implementing them either as direct method calls (in-process) or as RPC proxies (out-of-process).
+```lisp
+(defgeneric chain-tip (chain))
+(defgeneric chain-find-ancestor (chain hash height))
+(defgeneric chain-is-in-main (chain hash))
 
-## libbitcoinkernel as a Lisp validation oracle
+(defclass real-chain () ((chainman :initarg :chainman)))
+(defmethod chain-tip ((c real-chain))
+  (chain-tip-hash (chainman-active-chain (slot-value c 'chainman))))
 
-This is the highest-leverage cross-check for a Lisp reimplementation.
+(defclass mock-chain () ((blocks :initarg :blocks)))
+(defmethod chain-tip ((c mock-chain))
+  (first (last (slot-value c 'blocks))))
+```
 
-### Strategy
+This lets us:
+- Mock chain state in tests without `cs_main` overhead.
+- Wire future integrations (a Lisp wallet, a UI) against an abstract interface.
 
-1. Build libbitcoinkernel as a shared library (`cmake -DBUILD_KERNEL_LIB=ON ...`).
-2. Write CFFI bindings for the C API in CL.
-3. For every Lisp validation entry point (`check-block`, `connect-block`, `verify-script`), also call libbitcoinkernel with the same inputs.
-4. Assert that the results match (including specific error codes for failures).
-5. Run this against a wide corpus: synthetic regtest chains, mainnet historical blocks, fuzz-generated inputs.
+The pattern is the same one Bitcoin Core uses; we just trade `virtual void` for `defgeneric`.
 
-Any divergence reveals a porting bug in the Lisp impl with the C++ as ground truth.
+## Multiprocess: deferred indefinitely
 
-### Pitfall: side effects
+Bitcoin Core's multiprocess work splits `bitcoind` into `bitcoin-node`, `bitcoin-gui`, `bitcoin-wallet` communicating via Cap'n Proto over a Unix socket. This solves: process-level isolation (a crashed wallet doesn't kill the node), independent restarts, future mobility (wallet on a different host than node).
 
-Some kernel APIs mutate state (loading a chainstate, validating a block updates the UTXO DB). The oracle harness needs to either:
-- Keep two parallel chainstate dirs (one for Core, one for the Lisp impl), or
-- Use libbitcoinkernel in "no-write" mode (script verification, individual `CheckBlock`) and replay blocks separately.
+For the Lisp impl, we **defer this indefinitely**. Justifications:
 
-The second is simpler and recommended for early development.
+1. **Single-binary suffices** for our scope (no wallet → no privilege boundary to worry about).
+2. **CL has no equivalent of `fork+exec+Cap'n Proto`** that would be idiomatic; introducing an IPC layer would be more friction than it's worth at our stage.
+3. **The `defgeneric` interfaces above** already give us testability — they don't need a process boundary.
 
-## Invariants & assumptions (from kernel header preamble)
+If, much later, a Lisp wallet were ever in scope, the interface seams to make it a separate process exist on day one — just not the Cap'n Proto bridge.
 
-1. **`kernel_context_create` is required** for state-rich operations. Stateless ones (e.g. script verification with caller-supplied PrecomputedTransactionData) can use the static context.
-2. **The user owns memory** returned by `*_create` and must `*_destroy` it.
-3. **Pointers passed in are not retained** past the call.
-4. **Thread safety** is per-context; concurrent calls on the same context require coordination.
-5. **Error handling** is via return codes; some functions accept out-params for more detail.
+## Lessons from Core's kernel extraction (applied to our design)
+
+| Lesson from Core | Our application |
+|------------------|-----------------|
+| Consensus + storage form one inseparable unit. | `:bitcoin-lisp/consensus` owns the LevelDB FFI. Mempool and indexes never touch it directly. |
+| Mempool is *not* consensus. | `:bitcoin-lisp/mempool` is a separate package. Its tests can break, but `:bitcoin-lisp/consensus` cannot. |
+| Indexes are observers, not participants. | All indexes consume the validation-bus, never reach into the chainstate from outside the package. |
+| Validation events need a serialized delivery queue. | `validation-bus` (doc 15) provides this; subscribers are dispatched off the validation thread. |
+| Consensus needs a runtime context (libsecp256k1 contexts, signal handlers). | We keep this on `node-context` (no separate `kernel-context` struct — we have no library boundary). |
+| The C API in `bitcoinkernel.h` is intentionally small (~20 functions). | The public API of `:bitcoin-lisp/consensus` should be similarly small. Resist exposing internals as a convenience. |
+| Stability of the consensus surface > convenience of mempool callers. | If a mempool feature wants to peek into validation internals, that's a smell — refactor the consensus API to expose the right query instead. |
+
+## Invariants & assumptions
+
+1. **`:bitcoin-lisp/consensus` is the *only* package whose behavior must match Bitcoin Core byte-for-byte.** Other packages may diverge in design as long as they call into consensus correctly.
+2. **Public consensus API never returns CL conditions for consensus-invalid inputs**: it returns `(VALUES NIL :error-key)`. Conditions are reserved for *programmer errors* (out-of-context calls, type mismatches).
+3. **No cyclic dependencies.** The package graph above is a DAG.
+4. **Tests live in `:bitcoin-lisp/consensus.test`** (a separate ASDF system) and depend on the corresponding production package. Tests for non-consensus packages similarly mirror their package structure.
+5. **A consensus bug in a non-consensus package is a categorization error.** If a P2P bug allows accepting an invalid block, the root cause is that the consensus surface let it through — fix in consensus, not in P2P.
 
 ## Historical quirks
 
-- libbitcoinkernel was years in development; the C API only stabilized in a 2024-era PR series. Earlier abstraction efforts (the `interfaces::` layer) predate it and focus more on intra-process abstraction.
-- Multiprocess work has been incremental — the dispatcher (`bitcoin -m`), the build options (`-DENABLE_IPC=ON`), Cap'n Proto schemas, libmultiprocess — landed in multiple PR series over several years.
-- Currently `bitcoin-gui` and `bitcoin-node` exist as separate multiprocess binaries; `bitcoin-wallet` is closer to a CLI tool but is being wired up.
-- The `bitcoin` dispatcher (`src/bitcoin.cpp`) is the longer-term plan: one binary that subsumes `bitcoind`, `bitcoin-cli`, `bitcoin-tx`, `bitcoin-util`, `bitcoin-wallet`, selecting subcommand by argv.
+- Bitcoin Core's kernel extraction has been incremental since ~2018; the C API only stabilized to a draft form in 2024. Earlier abstraction (the `interfaces::` layer) predates it and was originally for the multiprocess effort.
+- Some files live in both `src/kernel/` and `src/node/` because the kernel needs them but they predate the cleanup. Examples: `chainstate.h`, `coins_view_db.h`.
+- The `bitcoin-chainstate.cpp` example consumer is a minimalist demonstration of the kernel API; useful as inspiration for our `validate-block-only` test harness.
 
 ## BIP references
 
-None. These are implementation choices.
+None directly; this is implementation architecture.
 
 ## Lisp considerations
 
-- **Use libbitcoinkernel as oracle from day one.** This is the single most valuable testing strategy. Build the kernel; write CFFI bindings (minimal — start with `kernel_block_create`, `kernel_chainstate_manager_process_block`, `kernel_script_verify`); diff every Lisp result against it.
-- **Don't try to *be* libbitcoinkernel.** It's a moving target with unstable API. Use it as ground truth, but the Lisp impl is independent.
-- **`interfaces::` patterns translate well to CL protocols.** Define `defgeneric chain-tip`, `defgeneric chain-find-block`, etc. Decouple wallet/UI from node internals through these.
-- **Multiprocess: defer indefinitely.** Multiprocess solves problems (isolation, restartability) that aren't yet pressing for a port. A single-binary Lisp node is simpler and sufficient.
-- **Cap'n Proto** is a great choice if/when multiprocess matters. CL has `cl-capnproto` and similar — workable, though less mature than the C++ bindings.
-- **For wallet — out of scope** but worth noting that if it gets in scope, the right path is to define `interfaces::Wallet`-equivalent in CL and not let the wallet code reach into chainstate directly.
+- **ASDF system layout**: one system per package. Use `defsystem` with explicit `:depends-on` lists; don't `:use` other internal packages — only `:cl` and the standard external libraries (cffi, bordeaux-threads).
+- **Avoid `defmacro` magic at the consensus boundary**. Macros that expand into consensus rules are hard to verify formally. Keep the consensus package boring CL code; reserve macro use for the non-consensus DSL parts.
+- **Documentation strings on every exported symbol**, with a `(declaim (ftype (function ...) ...))` declaration immediately above for type-checked compilation.
+- **Compile-time settings**: `(declaim (optimize (speed 3) (safety 1) (debug 1)))` in consensus files after the test pass; safety can drop to 0 only after the diff harness has been green for weeks.
+- **No reader macros** in consensus files. Reader-macro-driven syntax is delightful but makes formal-verification tooling harder to write.
 
 ## Open questions
 
-- What exact libbitcoinkernel API subset does the Lisp port need for differential testing? Probably: context create/destroy, block parse, full-block validation, script verify with flags, block-index iteration. That's <20 functions.
-- Are there breaking-change schedules for the kernel API to worry about? The header says yes ("expect breaking changes"). Strategy: pin to a specific Bitcoin Core SHA for the kernel build; bump deliberately.
-- Would the Lisp impl ever *be* a library others depend on? If so, expose a Lisp-flavored "Bitcoin Lisp Kernel" API. Not a milestone-1 concern.
-- Multiprocess: probably never in the Lisp port — but if we ever want wallet isolation, define interfaces cleanly now.
+- Whether to expose `connect-block` directly to non-consensus callers or only via `process-block`. Tentative: only `process-block`; if a caller wants more granularity, they invoke the validate-only path on a temp view.
+- Whether `:bitcoin-lisp/consensus` should be uploaded to Quicklisp as a standalone library. Possibly useful as a reference impl for tools that want consensus checks without a full node. But: API stability is a commitment we may not want to make pre-1.0.
+- Should non-consensus packages be free to add new features without bumping the consensus package version? Yes — that's the entire point of the boundary.
+- A formal-verification pass on `:bitcoin-lisp/consensus` could use ACL2, Coq (via lispy frontends), or homegrown CL theorem-prover tooling. Out of scope here, but the boundary is *what makes that pass possible at all*.

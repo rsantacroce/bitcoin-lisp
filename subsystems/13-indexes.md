@@ -139,6 +139,207 @@ When a snapshot is loaded, the historical chain is not yet validated. Indexes ha
 
 Pin: `BaseIndex` checks `ChainstateRole` in its `BlockConnected` handler.
 
+## Algorithms (Lisp pseudocode)
+
+### `BaseIndex` catch-up loop
+
+```lisp
+(defclass base-index ()
+  ((db          :accessor index-db)
+   (best-block  :accessor index-best-block)
+   (worker      :accessor index-worker)
+   (subscriber  :accessor index-subscriber)))
+
+(defgeneric custom-init (index))
+(defgeneric custom-append (index block-info))
+(defgeneric custom-remove (index block-info))
+(defgeneric custom-commit (index batch))
+
+(defun start-index (index chainman)
+  "Catch up from INDEX's last persisted block, then subscribe to live."
+  (custom-init index)
+  (setf (index-worker index)
+        (make-thread (lambda () (index-catchup-loop index chainman))
+                     :name (format nil "index-~A" (index-name index)))))
+
+(defun index-catchup-loop (index chainman)
+  (let ((tip (chain-tip-hash (chainman-active-chain chainman))))
+    (loop while (not (equalp (index-best-block index) tip)) do
+      (let* ((next-h (chain-next-block-after chainman
+                                              (index-best-block index)))
+             (next   (read-block (chainman-blockman chainman)
+                                  (cblockindex-data-pos next-h))))
+        (custom-append index (make-block-info :block next :index next-h))
+        (setf (index-best-block index) (cblockindex-block-hash next-h))
+        (when (zerop (mod (cblockindex-height next-h) 100))
+          (custom-commit index nil))))
+    (custom-commit index nil)
+    ;; Now subscribe for live updates.
+    (subscribe-validation-interface index)))
+```
+
+### GCSFilter encoding (BIP158)
+
+```lisp
+(defun gcs-encode-set (elements N P)
+  "Encode a set as a Golomb-coded sequence.
+   N = |elements|; P = false-positive rate exponent (basic filter: 19);
+   M = N · 2^P."
+  (let* ((M (* N (expt 2 P)))
+         (mapped (sort (mapcar (lambda (e) (mod (siphash *siphash-key* e) M))
+                               elements)
+                       #'<))
+         (bit-stream (make-bit-stream)))
+    (loop for prev = 0 then current
+          for current in mapped
+          for delta = (- current prev)
+          do (let* ((q (floor delta (expt 2 P)))
+                    (r (mod delta (expt 2 P))))
+               ;; Unary: q ones followed by a zero.
+               (dotimes (i q) (write-bit bit-stream 1))
+               (write-bit bit-stream 0)
+               ;; Then P-bit binary remainder.
+               (write-bits bit-stream r P)))
+    (concatenate 'octet-vector
+                 (write-compact-size-bytes N)
+                 (bit-stream-bytes bit-stream))))
+```
+
+### GCSFilter match query
+
+```lisp
+(defun gcs-filter-match-any (filter-bytes query-elements N P)
+  "Test whether any of QUERY-ELEMENTS may be in the set encoded by FILTER-BYTES.
+   False positives at rate 2^-P; no false negatives."
+  (let* ((M (* N (expt 2 P)))
+         (mapped (sort (mapcar (lambda (e) (mod (siphash *siphash-key* e) M))
+                               query-elements)
+                       #'<))
+         (bit-stream (make-bit-stream :bytes filter-bytes))
+         (q-iter mapped)
+         (cumulative 0))
+    (loop repeat N do
+      (let* ((q (count-leading-ones bit-stream))
+             (_ (read-bit bit-stream))         ; consume the terminator 0
+             (r (read-bits bit-stream P))
+             (delta (+ (* q (expt 2 P)) r)))
+        (declare (ignore _))
+        (incf cumulative delta)
+        ;; Advance q-iter while q-iter < cumulative.
+        (loop while (and q-iter (< (car q-iter) cumulative))
+              do (pop q-iter))
+        (when (and q-iter (= (car q-iter) cumulative))
+          (return-from gcs-filter-match-any t))))
+    nil))
+```
+
+### BIP158 BASIC filter contents
+
+```lisp
+(defun build-basic-filter (block view)
+  "Per BIP158: contents = unique scripts that are either spent by an input,
+   or created by an output. Includes coinbase outputs."
+  (let ((elements (make-hash-table :test 'equalp)))
+    (dolist (tx (block-txs block))
+      ;; Outputs: scripts being created.
+      (dolist (out (tx-outputs tx))
+        (let ((spk (txout-script-pubkey out)))
+          (unless (or (zerop (length (cscript-bytes spk)))
+                      (op-return-p spk))
+            (setf (gethash (cscript-bytes spk) elements) t))))
+      ;; Inputs (non-coinbase): scripts being spent.
+      (unless (coinbase-p tx)
+        (dolist (in (tx-inputs tx))
+          (let* ((coin (get-coin view (txin-prevout in)))
+                 (spk  (and coin (coin-script-pubkey coin))))
+            (when (and spk (not (op-return-p spk)))
+              (setf (gethash (cscript-bytes spk) elements) t))))))
+    (gcs-encode-set (hash-table-keys elements)
+                    (hash-table-count elements)
+                    +basic-filter-p+)))            ; 19
+```
+
+### Filter header chain
+
+```lisp
+(defun compute-filter-header (filter-bytes prev-filter-header)
+  (sha256d (concatenate 'octet-vector
+                        (sha256d filter-bytes)
+                        prev-filter-header)))
+```
+
+### MuHash3072 update
+
+```lisp
+(defun apply-coin-hash (muhash outpoint coin)
+  "Multiply a single (outpoint, coin)'s element into the accumulator."
+  (let* ((element (hash-coin-for-muhash outpoint coin))
+         (z (expand-to-3072 element)))
+    (muhash-multiply muhash z)))
+
+(defun remove-coin-hash (muhash outpoint coin)
+  (let* ((element (hash-coin-for-muhash outpoint coin))
+         (z (expand-to-3072 element)))
+    (muhash-divide muhash z)))                    ; modular inverse
+
+(defun hash-coin-for-muhash (outpoint coin)
+  (sha256 (concatenate 'octet-vector
+                       (serialize-outpoint outpoint)
+                       (serialize-coin coin))))
+```
+
+### Partial merkle tree (BIP37 / `merkleblock`)
+
+```lisp
+(defun build-partial-merkle-tree (block matching-txids)
+  "Construct (hashes, flags) for a merkleblock containing just the
+   txids that match a filter."
+  (let* ((all-txids (mapcar #'compute-txid (block-txs block)))
+         (n (length all-txids))
+         (height (ceiling (log (max 1 n) 2)))
+         (flags (make-array 0 :element-type 'bit :adjustable t :fill-pointer 0))
+         (hashes '()))
+    (labels ((walk (level pos)
+               (let* ((children-have-match
+                        (subtree-contains-match-p level pos matching-txids))
+                      (node-hash (compute-merkle-subtree-hash all-txids level pos)))
+                 (vector-push-extend (if children-have-match 1 0) flags)
+                 (cond
+                   ((or (zerop level) (not children-have-match))
+                    (push node-hash hashes))
+                   (t (walk (1- level) (* 2 pos))
+                      (when (< (1+ (* 2 pos)) (subtree-width level pos))
+                        (walk (1- level) (1+ (* 2 pos)))))))))
+      (walk height 0))
+    (values n (nreverse hashes) flags)))
+```
+
+## Edge cases (explicit enumeration)
+
+1. **A reorg during catch-up**: index reads block N from disk, but by the time it's commit-ready, N has been disconnected. `BaseIndex` handles by listening to `BlockDisconnected` and calling `custom-remove` before re-applying.
+2. **An empty-block filter** (only coinbase): still has the coinbase's output script, except if it's an `OP_RETURN`. May yield an empty set.
+3. **`OP_RETURN` outputs excluded from filters** (BIP158): the script bytes never go in. Important for testing.
+4. **Filter false-positive rate**: 2^-19 per query element. For wallets with thousands of addresses, expected ~1 false positive per several million blocks. Tests should not assert "no false positives" — they should assert "expected_false_positive_rate ± epsilon."
+5. **Filter header chain breaks if any block's filter is wrong**: a single byte off and every later filter-header diverges.
+6. **MuHash inverse for spent coins**: requires modular inverse over the 3072-bit integer field. Use libsecp256k1's scalar arithmetic or implement Fermat's-little-theorem-based inverse.
+7. **Empty MuHash (genesis-like state)**: the multiplicative identity (1 in the field). Don't store 0 — that breaks the inverse.
+8. **`txindex` size**: ~50 GB on mainnet. Disk-cache pressure can stall the catch-up worker; throttle if needed.
+9. **`coinstats` with hash_serialized_3 vs muhash**: two different modes; the index typically stores both. Ensure iteration order for hash_serialized_3 matches `gettxoutsetinfo` (doc 09).
+10. **Partial merkle tree flags vector**: must be exactly the right size — too short and the reader assumes more children; too long and the trailing bits are ignored (but may indicate a bug). Verify by reconstructing the merkle root and comparing.
+11. **Pruning protection**: an index whose `best_block` is more than the prune window behind tip can't catch up if older blocks have been pruned. `BlockManager` consults indexes before pruning.
+12. **Multi-index startup ordering**: each index starts its own thread; they catch up independently. Don't assume cross-index synchronization.
+
+## Test corpus
+
+| Source | What |
+|--------|------|
+| BIP158 test vectors | Standard set + hand-crafted small blocks. |
+| `getblockfilter` RPC against Core | For each regtest block, our filter bytes match Core's exactly. |
+| Wallet rescan via filters | A wallet with known addresses replays the filter chain and finds the expected matches; assert against Core's `scantxoutset` results. |
+| `gettxoutsetinfo` (muhash mode) | At every regtest block, our muhash matches Core's. |
+| Reorg during catch-up | Force a 6-block reorg while txindex is catching up; ensure the post-reorg index is consistent. |
+| Property test | Round-trip random GCS sets through encode + decode; query for each member returns true. |
+
 ## Invariants & assumptions
 
 1. **Index DB last-indexed-hash and chainstate tip are independent**; the index follows lazily, may be behind by an unbounded number of blocks at any moment.

@@ -261,6 +261,293 @@ The per-network parameter bundle (`src/consensus/params.h`):
 | `nPowTargetTimespan` | 2 weeks on mainnet. |
 | `signet_blocks`, `signet_challenge` | Signet-specific. |
 
+## Algorithms (Lisp pseudocode)
+
+### `check-transaction` (context-free)
+
+```lisp
+(defun check-transaction (tx)
+  "Pure function on the tx bytes. Pre-UTXO consensus check.
+   Returns (VALUES OK ERROR-KEY) where ERROR-KEY is a keyword on failure."
+  (cond
+    ((null (tx-inputs tx))                       (values nil :bad-txns-vin-empty))
+    ((null (tx-outputs tx))                      (values nil :bad-txns-vout-empty))
+    ((> (tx-weight tx) +max-block-weight+)       (values nil :bad-txns-oversize))
+    ((some (lambda (o) (or (< (txout-value o) 0)
+                           (> (txout-value o) +max-money+)))
+           (tx-outputs tx))                      (values nil :bad-txns-vout-outofrange))
+    ((not (money-range-p (reduce #'+ (tx-outputs tx) :key #'txout-value)))
+     (values nil :bad-txns-txouttotal-toolarge))
+    ((has-duplicate-inputs-p tx)                 (values nil :bad-txns-inputs-duplicate))
+    ((coinbase-p tx)
+     (let ((ss (txin-script-sig (first (tx-inputs tx)))))
+       (if (<= 2 (length ss) 100)
+           (values t nil)
+           (values nil :bad-cb-length))))
+    ((some (lambda (in) (outpoint-null-p (txin-prevout in)))
+           (tx-inputs tx))
+     (values nil :bad-txns-prevout-null))
+    (t (values t nil))))
+
+(defun has-duplicate-inputs-p (tx)
+  "CVE-2018-17144 defense: never trust a tx with duplicate inputs."
+  (let ((seen (make-hash-table :test 'equalp)))
+    (dolist (in (tx-inputs tx))
+      (let ((op (txin-prevout in)))
+        (when (gethash op seen)
+          (return-from has-duplicate-inputs-p t))
+        (setf (gethash op seen) t)))
+    nil))
+```
+
+### `check-tx-inputs` (context-dependent)
+
+```lisp
+(defun check-tx-inputs (tx view spend-height)
+  "Tx-level checks that require chain state. Does NOT run scripts.
+   Returns (VALUES OK FEE ERROR-KEY)."
+  (let ((total-in 0))
+    (dolist (in (tx-inputs tx))
+      (let ((coin (get-coin view (txin-prevout in))))
+        (cond
+          ((or (null coin) (coin-spent-p coin))
+           (return-from check-tx-inputs
+             (values nil 0 :bad-txns-inputs-missingorspent)))
+          ;; Coinbase maturity (BIP30 not handled here; see ConnectBlock).
+          ((and (coin-coinbase-p coin)
+                (< (- spend-height (coin-height coin)) +coinbase-maturity+))
+           (return-from check-tx-inputs
+             (values nil 0 :bad-txns-premature-spend-of-coinbase)))
+          ((not (money-range-p (coin-value coin)))
+           (return-from check-tx-inputs
+             (values nil 0 :bad-txns-inputvalues-outofrange))))
+        (incf total-in (coin-value coin))
+        (unless (money-range-p total-in)
+          (return-from check-tx-inputs
+            (values nil 0 :bad-txns-inputvalues-outofrange)))))
+    (let ((total-out (reduce #'+ (tx-outputs tx) :key #'txout-value)))
+      (when (< total-in total-out)
+        (return-from check-tx-inputs (values nil 0 :bad-txns-in-belowout)))
+      (let ((fee (- total-in total-out)))
+        (unless (money-range-p fee)
+          (return-from check-tx-inputs (values nil 0 :bad-txns-fee-outofrange)))
+        (values t fee nil)))))
+```
+
+### `is-final-tx` and sequence locks (BIP68/112/113)
+
+```lisp
+(defun is-final-tx (tx block-height block-time)
+  "BIP113: block-time is MTP, not the block's own nTime."
+  (cond
+    ((zerop (tx-locktime tx)) t)               ; never locked
+    ((< (tx-locktime tx) +locktime-threshold+) ; height mode
+     (or (> block-height (tx-locktime tx))
+         (every (lambda (in) (= (txin-sequence in) +sequence-final+))
+                (tx-inputs tx))))
+    (t                                          ; time mode
+     (or (> block-time (tx-locktime tx))
+         (every (lambda (in) (= (txin-sequence in) +sequence-final+))
+                (tx-inputs tx))))))
+
+(defun calculate-sequence-locks (tx view block-index)
+  "Returns (VALUES MIN-HEIGHT MIN-MEDIAN-TIME-PAST).
+   Only meaningful for tx-version ≥ 2."
+  (when (< (tx-version tx) 2)
+    (return-from calculate-sequence-locks (values -1 -1)))
+  (let ((min-h -1) (min-t -1))
+    (loop for in in (tx-inputs tx) and idx from 0
+          do (let ((seq (txin-sequence in)))
+               (unless (logtest seq +seq-disable-flag+)
+                 (let* ((coin (get-coin view (txin-prevout in)))
+                        (input-height (coin-height coin))
+                        (units (logand seq +seq-mask+)))
+                   (if (logtest seq +seq-type-flag+)
+                       ;; Time-based: 512-second units, relative to input parent's MTP.
+                       (let* ((parent (block-index-at (1- input-height)))
+                              (parent-mtp (median-time-past parent)))
+                         (setf min-t (max min-t
+                                          (+ parent-mtp
+                                             (1- (ash units 9))))))
+                       ;; Block-based.
+                       (setf min-h (max min-h
+                                        (+ input-height units -1))))))))
+    (values min-h min-t)))
+
+(defun evaluate-sequence-locks (locks block-index)
+  (multiple-value-bind (h t-) (values-list locks)
+    (and (< h (block-index-height block-index))
+         (< t- (median-time-past block-index)))))
+```
+
+### `get-block-subsidy`
+
+```lisp
+(defun get-block-subsidy (height params)
+  (let* ((interval (consensus-params-subsidy-halving-interval params))
+         (halvings (floor height interval)))
+    (if (>= halvings 64)                       ; right shift below 1 satoshi
+        0
+        (ash 5000000000 (- halvings)))))       ; 50 BTC = 5e9 satoshis
+```
+
+### Witness commitment construction (BIP141)
+
+```lisp
+(defconstant +witness-commitment-magic+
+  #(#x6a #x24 #xaa #x21 #xa9 #xed))            ; OP_RETURN OP_PUSH36 "aa21a9ed"
+
+(defun compute-witness-commitment (block witness-reserved-value)
+  "Returns the 32-byte commitment hash to embed in the coinbase output."
+  (let* ((witness-merkle-root
+           (block-merkle-root
+             (cons (zero-uint256)              ; coinbase wtxid = 0x00…00
+                   (mapcar #'compute-wtxid (rest (block-txs block)))))))
+    (sha256d (concatenate '(simple-array (unsigned-byte 8) (*))
+                          witness-merkle-root
+                          witness-reserved-value))))
+
+(defun verify-witness-commitment (block)
+  "Block is valid iff witness commitment matches OR no tx has witness."
+  (let ((has-witness (some #'has-witness-p (rest (block-txs block)))))
+    (cond
+      ((not has-witness) t)                    ; no commitment required
+      (t (let ((commitment-output
+                 (find-witness-commitment-output (first (block-txs block)))))
+           (cond
+             ((null commitment-output) nil)
+             (t (let* ((reserved (coinbase-witness-reserved (first (block-txs block))))
+                       (expected (compute-witness-commitment block reserved)))
+                  (equalp commitment-output expected)))))))))
+```
+
+### Block merkle root (with duplicate-collision check)
+
+```lisp
+(defun block-merkle-root (txids &key (mutated-p nil))
+  "Compute the merkle root over TXIDS. The MUTATED-P out-flag is set if
+   any pair-step encounters two identical siblings (CVE-2012-2459 — the
+   merkle tree is malleable for non-power-of-two leaf counts, so callers
+   that care must reject the block on MUTATED-P = T)."
+  (let ((level (copy-list txids)))
+    (loop while (> (length level) 1) do
+      (when (oddp (length level))
+        (setf level (append level (list (car (last level))))))
+      (let ((next '()))
+        (loop for (a b) on level by #'cddr while b do
+          (when (equalp a b)
+            (when mutated-p (setf mutated-p t)))
+          (push (sha256d (concatenate 'octet-vector a b)) next))
+        (setf level (nreverse next))))
+    (values (first level) mutated-p)))
+```
+
+In `CheckBlock`, both the regular merkle root and the witness merkle root use this function. The witness root substitutes `0x00…00` for the coinbase wtxid.
+
+### Sigop cost
+
+```lisp
+(defun get-block-sigop-cost (block view flags)
+  (loop for tx in (block-txs block)
+        sum (get-transaction-sigop-cost tx view flags)))
+
+(defun get-transaction-sigop-cost (tx view flags)
+  (+ (* +witness-scale-factor+ (get-legacy-sigop-count tx))
+     (* +witness-scale-factor+ (get-p2sh-sigop-count tx view))
+     (get-witness-sigop-count tx view flags)))
+
+(defun get-legacy-sigop-count (tx)
+  "Count OP_CHECKSIG[VERIFY] = 1 each, OP_CHECKMULTISIG[VERIFY] = 20 each."
+  (+ (sigop-count-in-script (txin-script-sig (first (tx-inputs tx))) :accurate nil)
+     (loop for o in (tx-outputs tx)
+           sum (sigop-count-in-script (txout-script-pubkey o) :accurate nil))))
+
+(defun get-witness-sigop-count (tx view flags)
+  (when (not (flag-set-p flags :script-verify-witness))
+    (return-from get-witness-sigop-count 0))
+  (loop for in in (tx-inputs tx)
+        for coin = (get-coin view (txin-prevout in))
+        for script = (and coin (coin-script-pubkey coin))
+        sum (witness-input-sigop-count
+              script
+              (txin-script-sig in)
+              (txin-witness in))))
+```
+
+### BIP9 / BIP8 deployment state
+
+```lisp
+(defun versionbits-state (deployment index params)
+  "Return one of :defined :started :locked-in :active :failed for the
+   block represented by INDEX.
+
+   State transitions only occur at retarget boundaries (every 2016 blocks)."
+  (let* ((period   (bip9-deployment-period deployment))
+         (period-start (* period (floor (1+ (cblockindex-height index)) period)))
+         (state-index (block-at-height (1- period-start))))
+    (if (null state-index)
+        :defined
+        (let ((prior (versionbits-state deployment state-index params))
+              (mtp   (median-time-past state-index)))
+          (case prior
+            (:defined
+             (cond ((>= mtp (bip9-deployment-timeout deployment)) :failed)
+                   ((>= mtp (bip9-deployment-start-time deployment)) :started)
+                   (t :defined)))
+            (:started
+             (cond ((>= mtp (bip9-deployment-timeout deployment)) :failed)
+                   ((>= (count-signaling-blocks period state-index
+                                                (bip9-deployment-bit deployment))
+                        (bip9-deployment-threshold deployment))
+                    :locked-in)
+                   (t :started)))
+            (:locked-in
+             (if (>= (cblockindex-height index)
+                     (bip9-deployment-min-activation-height deployment))
+                 :active
+                 :locked-in))
+            (:active  :active)
+            (:failed  :failed))))))
+```
+
+A pure function of the block index — easy to memoize and easy to verify.
+
+## Edge cases (explicit enumeration)
+
+1. **CVE-2018-17144 (inflation bug)**: a tx with duplicate inputs combined with `assumevalid` skipping signature checks could double-spend within itself. Fix: `check-transaction` rejects duplicates *before* any chain context.
+2. **BIP30 grandfathered blocks**: heights 91 722 and 91 880 contain coinbase duplicates that are explicitly exempt. The check is `assert allow-bip30-collision || !coin.exists()`.
+3. **BIP16 ambiguity blocks**: a few blocks near the BIP16/P2SH activation date are exempt from strict P2SH evaluation. List is hard-coded.
+4. **`SIGHASH_SINGLE` out-of-range**: legacy sighash returns `uint256(1)` instead of erroring. See doc 03.
+5. **`COINBASE_MATURITY = 100`**: a coinbase output at height H is spendable starting at height H+100 (`spend-height - coin-height >= 100`).
+6. **Coinbase reward overpayment**: enforced in `ConnectBlock`, not in this layer. Coinbase value ≤ subsidy + fees.
+7. **Empty witness commitment**: legal if no tx has any witness. Required + correct hash otherwise.
+8. **Witness merkle root with `coinbase.wtxid = 0`**: defined by BIP141; coinbase witness is "reserved value", not a real wtxid.
+9. **Locktime threshold 500_000_000**: under = height mode, ≥ = Unix-time mode. BIP113 made the time comparison use MTP, not block nTime.
+10. **`nSequence = 0xfffffffe` enables nLockTime but not relative locktimes** (bit 31 cleared = relative-lock enabled; bit 22 = type-flag). Common porting confusion.
+11. **Sequence-lock height units are 1**: i.e. `nSequence & 0xFFFF = 1` means "must wait 1 block past the parent's confirmation."
+12. **Sequence-lock time units are 512 seconds**: `1 << 9`. A value of 1 = 512 s wait, NOT 1 s.
+13. **Subsidy halving boundary**: at exactly height 210000, `floor(210000/210000) = 1`, so the new (halved) subsidy applies. Off-by-one is a common bug.
+14. **Block weight is computed in units, not bytes**: `weight = 3 * base_size + total_size`. Some engineers conflate "weight" with "size."
+15. **A block with zero witness transactions** is valid without any witness commitment in the coinbase. Adding an empty witness commitment is also valid (idempotent).
+16. **BIP34's height-in-coinbase is a `CScriptNum`-encoded push**: variable length, signed-magnitude. The decoder must accept any valid `CScriptNum` encoding of the height.
+17. **BIP65/CLTV operates on `nLockTime`**, not block height directly; the script-side operand is interpreted against the spending tx's locktime.
+18. **`OP_CSV` operates on `nSequence`**: the input being spent must have a sequence ≥ the operand, AND not have the disable flag set.
+19. **MTP for a chain shorter than 11 blocks**: returns the median of whatever's available (or 0 for genesis). Real impact: testnet edge cases.
+20. **Sigop cost over-counts `OP_CHECKMULTISIG` in legacy**: as 20 even if the script uses fewer keys. P2WSH (witness v0) counts accurately; tapscript counts 0.
+
+## Test corpus
+
+| Source | What |
+|--------|------|
+| `src/test/data/tx_valid.json` / `tx_invalid.json` | Comprehensive tx-level acceptance vectors, including value overflows, duplicate inputs, locktimes, BIP66/68/112 edges. |
+| `src/test/data/sighash.json` | Sighash construction. |
+| Heights 91722, 91880, 209921, 363725, 388381, 419328, 481824 | BIP30 collision + BIP34/66/65/CSV/SegWit activation boundaries. Replay one block before and one after each boundary. |
+| Height 74638 | The CVE-2010-5139 value-overflow block (rolled back); included as a defense-in-depth test against re-introduction. |
+| Block 363731 | The first block with a BIP66-rejected signature (used as the BIP66-trigger test in many node bootstraps). |
+| BIP9 state-machine vectors | Functional test: simulate 12 retarget periods with various signaling patterns, assert state transitions. |
+| Property test | For random tx + random view, `check-transaction` is total (no crash, signals known error or success). |
+| RPC diff | Compare `getblockstats <height>` between Lisp impl and Core for `subsidy`, `total_fee`, `total_size`, `total_weight`, `sigops`. |
+
 ## Invariants & assumptions
 
 1. **`CheckTransaction` is a pure function of the tx bytes** — no side effects, no chain state.

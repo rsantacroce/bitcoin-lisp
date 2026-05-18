@@ -284,6 +284,363 @@ Tapscript replaces "sigop count" with a per-input **validation weight budget** (
 
 The budget is sized so that an attacker can't make script verification take more CPU per byte of witness than a legacy script can per byte of scriptSig.
 
+## Algorithms (Lisp pseudocode)
+
+### `verify-script` — top-level orchestration
+
+```lisp
+(defun verify-script (script-sig script-pubkey witness flags checker)
+  "Top-level: return T if the script-sig + witness satisfies script-pubkey.
+   Mirrors VerifyScript in src/script/interpreter.cpp."
+  (when (and (flag-set-p flags :script-verify-sigpushonly)
+             (not (push-only-p script-sig)))
+    (return-from verify-script (values nil :sig-pushonly)))
+  (let ((stack '()))
+    ;; 1) Run scriptSig (BASE).
+    (multiple-value-bind (ok err)
+        (eval-script stack script-sig flags checker :base)
+      (unless ok (return-from verify-script (values nil err))))
+    ;; 2) Save a copy of the stack (needed for P2SH redeem-script extraction
+    ;;    and to detect Witness-V0 patterns).
+    (let ((stack-copy (copy-list stack)))
+      ;; 3) Run scriptPubKey (BASE).
+      (multiple-value-bind (ok err)
+          (eval-script stack script-pubkey flags checker :base)
+        (unless ok (return-from verify-script (values nil err))))
+      ;; 4) Bare result check.
+      (when (or (null stack) (not (cast-to-bool (first stack))))
+        (return-from verify-script (values nil :eval-false)))
+      ;; 5) Native witness program in scriptPubKey?
+      (when (and (flag-set-p flags :script-verify-witness)
+                 (witness-program-p script-pubkey))
+        ;; scriptSig must be empty for native witness spends.
+        (unless (zerop (length (cscript-bytes script-sig)))
+          (return-from verify-script (values nil :witness-malleated)))
+        (return-from verify-script
+          (verify-witness-program (parse-witness-program script-pubkey)
+                                  witness flags checker)))
+      ;; 6) P2SH wrapping?
+      (when (and (flag-set-p flags :script-verify-p2sh)
+                 (p2sh-pattern-p script-pubkey))
+        ;; Last pushed item on the saved stack is the redeem script.
+        (let* ((redeem-bytes (or (first (last stack-copy))
+                                 (return-from verify-script
+                                   (values nil :p2sh-no-redeem))))
+               (redeem-script (make-script redeem-bytes))
+               (inner-stack (butlast stack-copy)))
+          ;; Run redeem script.
+          (multiple-value-bind (ok err)
+              (eval-script inner-stack redeem-script flags checker :base)
+            (unless ok (return-from verify-script (values nil err))))
+          (when (or (null inner-stack) (not (cast-to-bool (first inner-stack))))
+            (return-from verify-script (values nil :eval-false)))
+          ;; P2SH-wrapped witness program?
+          (when (and (flag-set-p flags :script-verify-witness)
+                     (witness-program-p redeem-script))
+            ;; scriptSig must be a single push (the redeem-script).
+            (unless (singleton-push-p script-sig)
+              (return-from verify-script (values nil :witness-malleated-p2sh)))
+            (return-from verify-script
+              (verify-witness-program (parse-witness-program redeem-script)
+                                      witness flags checker)))))
+      ;; 7) CLEANSTACK.
+      (when (and (flag-set-p flags :script-verify-cleanstack)
+                 (> (length stack) 1))
+        (return-from verify-script (values nil :cleanstack)))
+      (values t nil))))
+```
+
+### `verify-witness-program`
+
+```lisp
+(defun verify-witness-program (program witness flags checker)
+  "Dispatch on the witness version + program length.
+   PROGRAM is (witness-version, witness-program-bytes)."
+  (destructuring-bind (version bytes) program
+    (case version
+      (0 (cond
+           ((= (length bytes) +witness-v0-keyhash-size+)             ; 20 bytes
+            (verify-p2wpkh bytes witness flags checker))
+           ((= (length bytes) +witness-v0-scripthash-size+)          ; 32 bytes
+            (verify-p2wsh bytes witness flags checker))
+           (t (values nil :witness-program-wrong-length))))
+      (1 (cond
+           ((not (flag-set-p flags :script-verify-taproot))
+            ;; Unknown version: succeed (forward compatibility) unless
+            ;; the discourage policy flag rejects it.
+            (if (flag-set-p flags :script-verify-discourage-upgradable-witness)
+                (values nil :discourage-upgradable-witness)
+                (values t nil)))
+           ((/= (length bytes) +witness-v1-taproot-size+)
+            (values nil :witness-program-wrong-length))
+           ((= (length (witness-stack witness)) 0)
+            (values nil :witness-program-witness-empty))
+           ((and (= (length (witness-stack witness)) 1)
+                 (not (has-annex-p witness)))
+            ;; Key-path spend.
+            (verify-taproot-key-path bytes (witness-stack witness) checker))
+           (t
+            ;; Script-path spend.
+            (verify-taproot-script-path bytes witness flags checker))))
+      (t
+       ;; Unknown witness version: succeed for forward compat.
+       (if (flag-set-p flags :script-verify-discourage-upgradable-witness)
+           (values nil :discourage-upgradable-witness)
+           (values t nil))))))
+```
+
+### `eval-script` main loop (sketch)
+
+```lisp
+(defun eval-script (stack script flags checker sigversion
+                    &optional (execdata (make-script-execution-data)))
+  "Execute SCRIPT against STACK. Mutates STACK in place. Returns
+   (VALUES OK ERR)."
+  (let* ((bytes  (cscript-bytes script))
+         (len    (length bytes))
+         (pc     0)
+         (op-count 0)
+         (vfexec  '())                   ; conditional execution stack
+         (alt    '())
+         (pbegincodehash 0))             ; start of current scriptCode
+    (block dispatch
+      (loop while (< pc len) do
+        ;; Read next opcode + optional immediate push.
+        (multiple-value-bind (opcode push-data new-pc)
+            (read-opcode bytes pc)
+          (setf pc new-pc)
+          ;; Stack size cap.
+          (when (> (+ (length stack) (length alt)) +max-stack-size+)
+            (return-from eval-script (values nil :stack-size)))
+          ;; In legacy/SegWit-v0: count non-push opcodes; cap is 201.
+          (when (and (member sigversion '(:base :witness-v0))
+                     (> opcode op-16))
+            (incf op-count)
+            (when (> op-count +max-ops-per-script+)
+              (return-from eval-script (values nil :op-count))))
+          ;; Execution-mask check: skip body of non-taken IF branches,
+          ;; but still parse opcodes for structural validation.
+          (let ((exec? (every #'identity vfexec)))
+            (when (or exec? (control-op-p opcode))
+              ;; Disabled opcodes fail even in unexecuted branches (legacy/v0).
+              (when (disabled-op-p opcode sigversion)
+                (return-from eval-script (values nil :disabled-opcode)))
+              ;; Dispatch.
+              (multiple-value-bind (ok err)
+                  (dispatch-opcode opcode push-data stack alt vfexec
+                                   flags checker sigversion execdata
+                                   pbegincodehash)
+                (unless ok
+                  (return-from eval-script (values nil err)))
+                (when (eq opcode 'op-codeseparator)
+                  (setf pbegincodehash pc)
+                  (when (eq sigversion :tapscript)
+                    (setf (sed-codeseparator-pos execdata) pc)))))))))
+    ;; End-of-script checks.
+    (unless (null vfexec)
+      (return-from eval-script (values nil :unbalanced-conditional)))
+    (values t nil)))
+```
+
+`dispatch-opcode` is a giant case statement keyed by `opcode`. For maintainability, group by category (push, control, stack, bitwise, arithmetic, crypto, locktime, witness/tapscript-specific).
+
+### Legacy sighash (`SigVersion::BASE`)
+
+```lisp
+(defun signature-hash-legacy (script-code tx in-idx hash-type)
+  "Compute the pre-image hash for an ECDSA signature in legacy/P2SH.
+   Returns the 32-byte SHA256d of the constructed pre-image."
+  ;; Handle the SIGHASH_SINGLE-out-of-range quirk.
+  (when (and (= (logand hash-type +sighash-output-mask+) +sighash-single+)
+             (>= in-idx (length (tx-outputs tx))))
+    (return-from signature-hash-legacy
+      (let ((bytes (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
+        (setf (aref bytes 0) 1)
+        bytes)))                                ; uint256(1) sentinel
+  (with-hash-writer (hw)
+    ;; Build a modified tx-tmp:
+    ;;  - every input's scriptSig is cleared
+    ;;  - the input being signed gets script-code (with OP_CODESEPARATORs stripped)
+    ;;  - SIGHASH_NONE / SIGHASH_SINGLE / ANYONECANPAY mutate further
+    (let ((scrubbed-tx (sighash-scrub-tx tx in-idx script-code hash-type)))
+      (write-bytes hw (serialize-tx-no-witness scrubbed-tx))
+      (write-le-uint32 hw hash-type))))         ; full uint32, NOT just byte
+```
+
+### BIP143 sighash (`SigVersion::WITNESS_V0`)
+
+```lisp
+(defstruct precomputed-tx-data
+  hash-prevouts        ; SHA256d of all input outpoints
+  hash-sequence        ; SHA256d of all input nSequences
+  hash-outputs)        ; SHA256d of all outputs
+
+(defun precompute-tx-data (tx)
+  (let ((pp (with-hash-writer (hw)
+              (dolist (in (tx-inputs tx))
+                (serialize-outpoint (txin-prevout in) hw))))
+        (ps (with-hash-writer (hw)
+              (dolist (in (tx-inputs tx))
+                (write-le-uint32 (txin-sequence in) hw))))
+        (po (with-hash-writer (hw)
+              (dolist (out (tx-outputs tx))
+                (write-le-int64 (txout-value out) hw)
+                (write-var-bytes (txout-script-pubkey out) hw)))))
+    (make-precomputed-tx-data :hash-prevouts pp
+                              :hash-sequence ps
+                              :hash-outputs  po)))
+
+(defun signature-hash-bip143 (script-code tx in-idx amount hash-type cache)
+  (with-hash-writer (hw)
+    (write-le-uint32 hw (tx-version tx))
+    ;; hashPrevouts
+    (write-bytes hw
+      (if (anyone-can-pay-p hash-type)
+          (zero-uint256)
+          (precomputed-tx-data-hash-prevouts cache)))
+    ;; hashSequence
+    (write-bytes hw
+      (if (or (anyone-can-pay-p hash-type)
+              (member (logand hash-type +sighash-output-mask+)
+                      (list +sighash-none+ +sighash-single+)))
+          (zero-uint256)
+          (precomputed-tx-data-hash-sequence cache)))
+    ;; The input being signed
+    (let ((in (elt (tx-inputs tx) in-idx)))
+      (serialize-outpoint (txin-prevout in) hw)
+      (write-var-bytes script-code hw)
+      (write-le-int64 amount hw)
+      (write-le-uint32 (txin-sequence in) hw))
+    ;; hashOutputs
+    (write-bytes hw (compute-hash-outputs hash-type tx in-idx cache))
+    (write-le-uint32 hw (tx-locktime tx))
+    (write-le-uint32 hw hash-type)))
+```
+
+### BIP341 sighash (Taproot)
+
+```lisp
+(defun signature-hash-taproot
+    (tx in-idx hash-type cache execdata sigversion)
+  "Compute the BIP341 Taproot sighash. Tagged-hash with 'TapSighash';
+   SINGLE SHA-256, not double."
+  (let ((hw (make-hash-writer)))
+    ;; Epoch byte (always 0).
+    (hash-writer-write hw (make-array 1 :element-type '(unsigned-byte 8) :initial-element 0))
+    ;; Hash type.
+    (hash-writer-write hw (vector hash-type))
+    ;; nVersion, nLockTime.
+    (write-le-uint32 hw (tx-version tx))
+    (write-le-uint32 hw (tx-locktime tx))
+    ;; Per-tx commitments (cached: SHA256, not SHA256d, on each).
+    (unless (anyone-can-pay-p hash-type)
+      (hash-writer-write hw (taproot-cache-prevouts   cache))
+      (hash-writer-write hw (taproot-cache-amounts    cache))
+      (hash-writer-write hw (taproot-cache-scripts    cache))
+      (hash-writer-write hw (taproot-cache-sequences  cache)))
+    ;; Output commitments.
+    (let ((out-type (if (= hash-type +sighash-default+)
+                        +sighash-all+
+                        (logand hash-type +sighash-output-mask+))))
+      (when (= out-type +sighash-all+)
+        (hash-writer-write hw (taproot-cache-outputs cache))))
+    ;; Per-input
+    (let ((annex-present? (sed-annex-present? execdata)))
+      (hash-writer-write hw (vector (if annex-present? 1 0)))
+      (if (anyone-can-pay-p hash-type)
+          (serialize-input-in-place hw tx in-idx)
+          (write-le-uint32 hw in-idx))
+      (when annex-present?
+        (hash-writer-write hw (sed-annex-hash execdata))))
+    ;; Per-output (SIGHASH_SINGLE only)
+    (when (= (logand hash-type +sighash-output-mask+) +sighash-single+)
+      (hash-writer-write hw (sha256
+                              (serialize-output (elt (tx-outputs tx) in-idx)))))
+    ;; Tapscript extra
+    (when (eq sigversion :tapscript)
+      (hash-writer-write hw (sed-tapleaf-hash execdata))
+      (hash-writer-write hw (vector 0))      ; key version
+      (write-le-uint32 hw (or (sed-codeseparator-pos execdata) #xFFFFFFFF)))
+    ;; Single SHA-256 wrapped in the "TapSighash" tag.
+    (funcall *tap-sighash* (hash-writer-bytes hw))))
+```
+
+### Sigcache check
+
+```lisp
+(defparameter *sig-cache*
+  (make-lru-cache :max-bytes (* 32 1024 1024)
+                  :key-equal #'equalp))
+
+(defun cached-check-ecdsa (sig pubkey sighash)
+  "Verify an ECDSA signature, hitting a fixed-size LRU cache on success."
+  (let ((key (siphash *sig-cache-key* (concat sig pubkey sighash))))
+    (or (lru-get *sig-cache* key)
+        (let ((ok (verify-ecdsa-strict sighash sig pubkey)))
+          (when ok
+            (lru-put *sig-cache* key t))
+          ok))))
+```
+
+The cache stores *only* successes (failures are unbounded; cache poisoning would matter). The SipHash key is randomized per process so a peer can't precompute collisions to evict useful entries.
+
+### Tapscript validation weight
+
+```lisp
+(defun tapscript-check-sig (sig pubkey hash-type execdata stack flags checker)
+  "Decrement m_validation_weight_left and verify."
+  (when (zerop (length sig))
+    ;; Empty signature → fail, but no budget cost.
+    (return-from tapscript-check-sig nil))
+  (decf (sed-validation-weight-left execdata)
+        +tapscript-validation-weight-base+)   ; 50
+  (when (< (sed-validation-weight-left execdata) 0)
+    (signal-script-error :tapscript-validation-weight))
+  (when (zerop (length pubkey))
+    (signal-script-error :tapscript-empty-pubkey))
+  (case (length pubkey)
+    (32  (verify-schnorr (taproot-sighash hash-type ...) sig pubkey))
+    (t   ;; Unknown pubkey type — succeed for forward compat, may be discouraged.
+         (when (flag-set-p flags :script-verify-discourage-upgradable-pubkeytype)
+           (signal-script-error :discourage-upgradable-pubkey))
+         t)))
+```
+
+## Edge cases (explicit enumeration)
+
+1. **Disabled opcodes in unexecuted IF branch (BASE/WITNESS_V0)**: still fail. `dispatch-opcode` must check disabled before checking exec-mask.
+2. **`OP_RESERVED`, `OP_VER`, `OP_VERIF`, `OP_VERNOTIF`**: fail when executed; legal in unexecuted branch.
+3. **`OP_VERIF` / `OP_VERNOTIF` in an unexecuted branch**: still fail (they are *executed* even inside dead IF arms, per Satoshi's original bytecode walk). Many implementers get this wrong; the Lisp impl must verify against `script_tests.json`.
+4. **`OP_CHECKMULTISIG` dummy element**: with `NULLDUMMY` active, must be the empty byte string.
+5. **`OP_CHECKMULTISIG` sigop count**: legacy/P2SH counting uses `MAX_PUBKEYS_PER_MULTISIG = 20` pessimistically. Witness-V0 counting uses the exact `n` from the immediately preceding push (1..16 only — 17+ would be encoded as `OP_PUSH 1 17` and is therefore not recognized).
+6. **`OP_CODESEPARATOR`** inside a P2SH redeem script: legal but rarely seen; affects `scriptCode` for subsequent `OP_CHECKSIG`s within the redeem-script execution.
+7. **`SIGHASH_SINGLE` out of range**: legacy returns `uint256(1)` (the bytes `01 00 … 00`); BIP143 simply puts `hashOutputs = 0`. Verifying a real ECDSA signature against `uint256(1)` only succeeds if the signer knew the trick — but accepting the result is consensus.
+8. **`MINIMALIF` in TAPSCRIPT**: consensus. Condition operand must be exactly `0x` or `0x01`. In BASE/WITNESS_V0 the same rule is policy-only.
+9. **Push-data overlength**: an opcode like `OP_PUSHDATA1 0xFF` declares 255 bytes but the script ends earlier — fail.
+10. **Stack item size > 520 bytes** (BASE/WITNESS_V0/TAPSCRIPT): fail.
+11. **Total stack size > 1000 elements** (stack + altstack): fail.
+12. **Unknown `OP_SUCCESSx` opcode** in Tapscript: script succeeds, execution stops. The `DISCOURAGE_OP_SUCCESS` flag (policy) rejects in the mempool.
+13. **Annex-marked witness item** (last witness element starts with `0x50`): legal in Taproot; treated as the annex; not pushed onto the script stack. Tapscript script-path verification commits to the annex in the sighash.
+14. **P2SH with `scriptSig` containing non-push operations**: rejected by `SIGPUSHONLY` (always-on consensus rule for witness inputs; pre-witness was policy).
+15. **P2WPKH and P2WSH inside P2SH**: the outer scriptSig contains a single push of the inner witness program; the witness goes in the witness field. Common compatibility wrapper for old wallets.
+16. **`OP_IF` / `OP_NOTIF` on empty stack**: fail (insufficient inputs).
+17. **`OP_RETURN`**: makes the script fail immediately when executed. Used to encode unspendable data outputs.
+18. **Maximum script size**: 10 000 bytes (BASE/WITNESS_V0). Tapscript leaf scripts have no hard size cap separate from witness weight.
+19. **Sighash byte = 0 in BIP143**: invalid (must be one of `ALL/NONE/SINGLE`, possibly with `ANYONECANPAY`). Sighash byte = 0 in BIP341 means `SIGHASH_DEFAULT` and is the "implied SIGHASH_ALL" common case.
+20. **Tapscript empty pubkey** in `OP_CHECKSIG[VERIFY]`: fails with `TAPSCRIPT_EMPTY_PUBKEY` (do not interpret as "succeed for forward compat" — only unknown *length* pubkeys do that).
+
+## Test corpus
+
+| Source | What |
+|--------|------|
+| `src/test/data/script_tests.json` | Each entry: scriptSig, scriptPubKey, witness, flags, expected_error_or_OK. Run through `verify-script` and assert. **Most important file in the test set.** |
+| `src/test/data/sighash.json` | Tuples of (tx, scriptCode, in_idx, hash_type, expected_hash) covering legacy and BIP143. |
+| BIP341 wallet-test-vectors.json | Full Taproot key-path + script-path examples with intermediate hashes. |
+| BIP342 vectors | Tapscript opcodes including `OP_CHECKSIGADD` and `OP_SUCCESS`. |
+| Curated mainnet historical | A handful of "interesting" mainnet inputs: P2PK from genesis-era, the first SegWit tx, the first Taproot key-path tx, the first Taproot script-path tx. |
+| Property test | For random consensus-shaped tx, `verify-script(sig, pub, wit, flags, …) == verify-script(sig, pub, wit, flags, …)` is stable across implementations of the same data. |
+| Differential RPC | `validateaddress`, `decodescript`, and (where available) `verifyscript` outputs across Lisp impl and Core. |
+
 ## Invariants & assumptions
 
 1. **`SCRIPT_VERIFY_P2SH` is always on in consensus** since BIP16 activation (2012-04-01). All scripts validated post-activation use it.

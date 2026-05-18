@@ -175,6 +175,262 @@ Thin wrappers around libsecp256k1 byte arrays plus serialization helpers.
 
 Strict-encoding violations are rejected by `CheckSignatureEncoding` — `src/script/interpreter.h:161`.
 
+## Algorithms (Lisp pseudocode)
+
+### SHA-256 in pure CL
+
+We implement SHA-256 in pure Common Lisp (no FFI). The reference is FIPS 180-4 §6.2. Skeleton:
+
+```lisp
+(deftype word32 () '(unsigned-byte 32))
+
+(declaim (type (simple-array word32 (64)) +sha256-k+))
+(defparameter +sha256-k+
+  #(#x428a2f98 #x71374491 #xb5c0fbcf #xe9b5dba5 ; … 64 constants
+    ;; ...
+    ))
+
+(defstruct sha256-state
+  (h (make-array 8 :element-type 'word32
+                   :initial-contents '(#x6a09e667 #xbb67ae85 #x3c6ef372 #xa54ff53a
+                                       #x510e527f #x9b05688c #x1f83d9ab #x5be0cd19))
+     :type (simple-array word32 (8)))
+  (buffer (make-array 64 :element-type '(unsigned-byte 8))
+          :type (simple-array (unsigned-byte 8) (64)))
+  (buffer-len 0 :type (mod 65))
+  (total-bytes 0 :type (unsigned-byte 64)))
+
+(defun sha256-update (state bytes) ...)
+(defun sha256-final  (state) ...)
+
+(defun sha256 (bytes)
+  (let ((s (make-sha256-state)))
+    (sha256-update s bytes)
+    (sha256-final s)))
+
+(defun sha256d (bytes)
+  "Double SHA-256, used for txid, wtxid, block hash, merkle nodes."
+  (sha256 (sha256 bytes)))
+```
+
+Performance note: a hand-tuned SBCL impl with `(optimize (speed 3) (safety 0))` and unboxed `word32` arithmetic reaches ~50% of OpenSSL throughput, which is fast enough for everything except IBD. For IBD we can later add an optional FFI fast path — but the consensus-critical code stays in CL.
+
+### Double SHA-256 streaming — `HashWriter`
+
+```lisp
+(defstruct hash-writer
+  (state (make-sha256-state) :type sha256-state))
+
+(defun hash-writer-write (hw bytes)
+  (sha256-update (hash-writer-state hw) bytes))
+
+(defun hash-writer-finalize-sha256 (hw)
+  "Single-SHA256 of streamed data. Used as the inner half of tagged hashes."
+  (sha256-final (hash-writer-state hw)))
+
+(defun hash-writer-finalize (hw)
+  "SHA256d of streamed data."
+  (sha256 (hash-writer-finalize-sha256 hw)))
+```
+
+### BIP340 tagged hash with precomputed midstate
+
+```lisp
+(defun sha256-state-after (bytes)
+  "Return an SHA256-STATE that has consumed BYTES. The state can be cloned
+   and continued from."
+  (let ((s (make-sha256-state)))
+    (sha256-update s bytes)
+    s))
+
+(defun make-tagged-hasher (tag-string)
+  "BIP340 tagged hash with a one-time precomputed midstate.
+   tagged_hash(tag, msg) = SHA256(SHA256(tag) || SHA256(tag) || msg)"
+  (let* ((tag-bytes (string-to-octets tag-string :ascii))
+         (tag-hash  (sha256 tag-bytes))
+         (prefix    (concatenate '(simple-array (unsigned-byte 8) (*))
+                                 tag-hash tag-hash))
+         (midstate  (sha256-state-after prefix)))
+    (lambda (msg)
+      (let ((s (copy-sha256-state midstate)))
+        (sha256-update s msg)
+        (sha256-final s)))))
+
+;; Module load time: precompute every consensus tag exactly once.
+(defparameter *tap-sighash* (make-tagged-hasher "TapSighash"))
+(defparameter *tap-leaf*    (make-tagged-hasher "TapLeaf"))
+(defparameter *tap-branch*  (make-tagged-hasher "TapBranch"))
+(defparameter *tap-tweak*   (make-tagged-hasher "TapTweak"))
+(defparameter *bip340-aux*       (make-tagged-hasher "BIP0340/aux"))
+(defparameter *bip340-nonce*     (make-tagged-hasher "BIP0340/nonce"))
+(defparameter *bip340-challenge* (make-tagged-hasher "BIP0340/challenge"))
+```
+
+### RIPEMD-160 in pure CL
+
+Standard reference; ~150 lines. The only thing it's used for is `Hash160 = RIPEMD160(SHA256(x))`. Output: 20 bytes. Test corpus: RIPEMD-160 standard test vectors + a few `Hash160(pubkey) → P2PKH-key-hash` cases from Bitcoin Core's address tests.
+
+```lisp
+(defun hash160 (bytes)
+  (ripemd160 (sha256 bytes)))
+```
+
+### libsecp256k1 CFFI bindings (sketch)
+
+Only the functions actually used in consensus paths. The library is configured with the `--enable-module-schnorrsig --enable-module-extrakeys --enable-module-ellswift` flags at build time.
+
+```lisp
+(defpackage :bitcoin.secp256k1
+  (:use :cl :cffi))
+(in-package :bitcoin.secp256k1)
+
+(define-foreign-library libsecp256k1
+  (:darwin "libsecp256k1.dylib")
+  (:unix   "libsecp256k1.so")
+  (:windows "libsecp256k1.dll"))
+(use-foreign-library libsecp256k1)
+
+;; --- Context ---
+
+(defcfun "secp256k1_context_create"
+    :pointer (flags :uint))
+
+(defcfun "secp256k1_context_destroy"
+    :void (ctx :pointer))
+
+(defcfun "secp256k1_context_randomize"
+    :int (ctx :pointer) (seed32 :pointer))
+
+(defconstant +ctx-verify+ #x101)
+(defconstant +ctx-sign+   #x201)
+
+;; --- ECDSA verify ---
+
+(defcfun "secp256k1_ecdsa_signature_parse_der"
+    :int (ctx :pointer) (sig :pointer) (input :pointer) (input-len :size))
+
+(defcfun "secp256k1_ecdsa_verify"
+    :int (ctx :pointer) (sig :pointer) (msghash32 :pointer) (pubkey :pointer))
+
+(defcfun "secp256k1_ecdsa_signature_normalize"
+    :int (ctx :pointer) (sigout :pointer) (sigin :pointer))
+
+;; --- Schnorr verify (BIP340) ---
+
+(defcfun "secp256k1_schnorrsig_verify"
+    :int (ctx :pointer) (sig64 :pointer) (msg :pointer) (msglen :size)
+         (xonly-pubkey :pointer))
+
+;; --- Pubkey parse ---
+
+(defcfun "secp256k1_ec_pubkey_parse"
+    :int (ctx :pointer) (pubkey :pointer) (input :pointer) (input-len :size))
+
+(defcfun "secp256k1_xonly_pubkey_parse"
+    :int (ctx :pointer) (xonly :pointer) (input32 :pointer))
+
+;; --- High-level Lisp wrappers ---
+
+(defvar *verify-ctx* nil)  ; long-lived, randomized at startup
+
+(defun ensure-context ()
+  (unless *verify-ctx*
+    (setf *verify-ctx* (secp256k1-context-create +ctx-verify+))
+    (with-foreign-pointer (seed 32)
+      (fill-with-strong-random-bytes seed 32)
+      (secp256k1-context-randomize *verify-ctx* seed))))
+
+(defun verify-ecdsa-strict (msg32 sig-bytes pubkey-bytes)
+  "Return T if SIG-BYTES is a strict-DER signature over MSG32 by PUBKEY-BYTES.
+   Enforces low-S; rejects high-S signatures."
+  (ensure-context)
+  (with-foreign-pointer (sig 64)
+    (with-foreign-pointer (sig-norm 64)
+      (with-foreign-pointer (pk 64)
+        (with-foreign-pointer (msg 32)
+          (copy-bytes-to-foreign msg32 msg 32)
+          (when (zerop (secp256k1-ec-pubkey-parse
+                        *verify-ctx* pk
+                        (octets-to-foreign pubkey-bytes) (length pubkey-bytes)))
+            (return-from verify-ecdsa-strict nil))
+          (when (zerop (secp256k1-ecdsa-signature-parse-der
+                        *verify-ctx* sig
+                        (octets-to-foreign sig-bytes) (length sig-bytes)))
+            (return-from verify-ecdsa-strict nil))
+          ;; BIP146 low-S enforcement: reject if normalization changes the sig.
+          (when (= 1 (secp256k1-ecdsa-signature-normalize
+                      *verify-ctx* sig-norm sig))
+            (return-from verify-ecdsa-strict nil))
+          (= 1 (secp256k1-ecdsa-verify *verify-ctx* sig msg pk)))))))
+
+(defun verify-schnorr (msg sig64-bytes xonly-pubkey-bytes)
+  (ensure-context)
+  (with-foreign-pointer (xonly 64)
+    (with-foreign-pointer (sig  64)
+      (with-foreign-pointer (m   (length msg))
+        (copy-bytes-to-foreign msg sig64-bytes xonly-pubkey-bytes ...) ; abbreviated
+        (when (zerop (secp256k1-xonly-pubkey-parse
+                      *verify-ctx* xonly
+                      (octets-to-foreign xonly-pubkey-bytes)))
+          (return-from verify-schnorr nil))
+        (copy-bytes-to-foreign sig sig64-bytes 64)
+        (copy-bytes-to-foreign m   msg          (length msg))
+        (= 1 (secp256k1-schnorrsig-verify *verify-ctx* sig m (length msg) xonly))))))
+```
+
+### Constant-time secret-key zeroing
+
+```lisp
+(defstruct secret-key
+  (bytes (make-array 32 :element-type '(unsigned-byte 8))
+         :type (simple-array (unsigned-byte 8) (32))))
+
+(defmacro with-secret-key ((var) &body body)
+  "Allocate a SECRET-KEY whose BYTES are zeroed on unwind, regardless of
+   whether BODY exits normally or via a non-local transfer of control."
+  `(let ((,var (make-secret-key)))
+     (unwind-protect (progn ,@body)
+       (let ((b (secret-key-bytes ,var)))
+         (dotimes (i (length b))
+           (setf (aref b i) 0))
+         ;; Belt-and-braces: tell SBCL not to constant-fold the zeroing away.
+         (sb-sys:with-pinned-objects (b)
+           (let ((p (sb-sys:vector-sap b)))
+             (declare (ignore p))))))))
+```
+
+CL is not designed for secret-key handling; the above is "best effort" and acceptable only because we don't sign in the verifier-only impl. If signing is ever added, route it through libsecp256k1, which has audited constant-time paths.
+
+## Edge cases (explicit enumeration)
+
+1. **ECDSA signature with high S**: BIP146 rejects (`SCRIPT_VERIFY_LOW_S` is always on post-activation). The CFFI wrapper above rejects via `signature_normalize`.
+2. **Non-strict DER ECDSA signatures**: BIP66 rejects. `secp256k1_ecdsa_signature_parse_der` already enforces strict DER.
+3. **Empty signature**: legal in `OP_CHECKSIG` (returns false without erroring). Don't pass empty bytes to libsecp256k1; check first and return false in the Lisp wrapper.
+4. **`NULLFAIL` (BIP146)**: if a `CHECKSIG` returns false, the signature MUST be empty. This is enforced at the script-interpreter layer, not the crypto layer, but the crypto layer's "empty signature → false" semantics are part of the contract.
+5. **Schnorr signature length**: 64 bytes for SIGHASH_DEFAULT, 65 bytes if a sighash byte is appended.
+6. **Schnorr aux randomness**: signing requires aux randomness; verification does not (deterministic).
+7. **XOnly pubkey is 32 bytes**, not 33. Confusing X-only with compressed-with-prefix is a common porting bug.
+8. **Pubkey decompression**: `secp256k1_ec_pubkey_parse` accepts 33-byte compressed, 65-byte uncompressed, and 65-byte hybrid forms. The script interpreter rejects hybrid in standard checks.
+9. **Tagged-hash tag must be exact**: a single-byte change in the tag string changes the midstate, which silently changes the hash. Constant-test every consensus tag string against BIP340 vectors.
+10. **HMAC-SHA512 vs HMAC-SHA256**: BIP32 uses 512; BIP324 uses 256. Don't cross-wire.
+11. **SipHash key length**: 16 bytes (two 64-bit words). Cache invalidation keys are random-per-process; commitment keys (e.g. compact-block short IDs) are deterministic from the block header.
+12. **MuHash3072 element format**: each element is hashed first (with a fixed personalization), then multiplied into the accumulator. Inverse operation uses modular inverse of the same hashed value.
+
+## Test corpus
+
+| Source | What |
+|--------|------|
+| FIPS 180-4 SHA-256 test vectors | "abc", "abc"×N, the 1-million-'a' case. |
+| RIPEMD-160 test vectors | Standard from the RIPEMD-160 spec. |
+| BIP340 Appendix A vectors | Schnorr signing + verification. |
+| BIP66 test vectors (in `tx_valid.json` / `tx_invalid.json`) | Strict DER acceptance/rejection. |
+| BIP146 test vectors | Low-S and NULLFAIL. |
+| BIP143 sighash vectors | Witness-v0 sighashes. |
+| BIP341 vectors (in `bip-0341/wallet-test-vectors.json` upstream) | Taproot tagged hashes. |
+| BIP324 vectors (in `src/test/data/bip324_*.json`) | Transport handshake; not consensus but worth verifying. |
+| Hash160 round-trip | `RIPEMD160(SHA256(33-byte pubkey)) → 20-byte key-hash` matching `Solver` output for the same key. |
+| Round-trip test | For each ECDSA test vector in `script_tests.json`, parse the DER sig with our CFFI binding and re-verify against the same pubkey. |
+
 ## Invariants & assumptions
 
 1. **`CKey::Sign` produces a low-S DER ECDSA signature.** Any signer must produce this; verifiers reject the alternative S.

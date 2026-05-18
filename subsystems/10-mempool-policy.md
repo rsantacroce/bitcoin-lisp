@@ -155,6 +155,198 @@ When a block is disconnected (reorg), its txs were already removed from the memp
 
 `src/policy/fees/` (separate directory). Estimates the fee rate likely to get a tx confirmed within N blocks. Used by wallet RPC `estimatesmartfee`. Independent of the mempool's eviction logic.
 
+## Algorithms (Lisp pseudocode)
+
+### `accept-to-mempool` — pipeline entry
+
+```lisp
+(defun accept-to-mempool (mempool tx chainstate)
+  "Returns (VALUES STATUS DETAIL) — STATUS one of :ok :invalid :package-needed
+   :replaced :too-low-fee. DETAIL is a keyword for the rejection reason."
+  ;; 1) PreChecks: context-free + cheap policy.
+  (multiple-value-bind (ok err) (pre-checks tx chainstate)
+    (unless ok (return-from accept-to-mempool (values :invalid err))))
+  ;; 2) Inputs available?
+  (multiple-value-bind (view ok err) (build-view-for-tx tx mempool chainstate)
+    (unless ok (return-from accept-to-mempool (values :invalid err)))
+    ;; 3) Standardness of script-pubkeys (output sides + dust).
+    (multiple-value-bind (ok err) (policy-output-checks tx view)
+      (unless ok (return-from accept-to-mempool (values :invalid err))))
+    ;; 4) Conflicts → RBF eligibility.
+    (let ((conflicts (find-conflicting-mempool-txs mempool tx)))
+      (when conflicts
+        (multiple-value-bind (ok err)
+            (check-rbf-eligibility mempool tx conflicts)
+          (unless ok (return-from accept-to-mempool (values :invalid err))))))
+    ;; 5) Fee / feerate threshold.
+    (let* ((fee (calculate-tx-fee tx view))
+           (size (tx-virtual-size tx))
+           (feerate (/ fee size)))
+      (when (< feerate (mempool-min-relay-feerate mempool))
+        (return-from accept-to-mempool (values :too-low-fee :min-relay-fee))))
+    ;; 6) Policy script checks (stricter flags).
+    (multiple-value-bind (ok err)
+        (policy-script-checks tx view +standard-script-verify-flags+)
+      (unless ok (return-from accept-to-mempool (values :invalid err))))
+    ;; 7) Consensus script checks (would the next block accept it?).
+    (multiple-value-bind (ok err)
+        (consensus-script-checks tx view (get-next-block-script-flags chainstate))
+      (unless ok (return-from accept-to-mempool (values :invalid err))))
+    ;; 8) Ancestor / descendant limits.
+    (multiple-value-bind (ok err) (check-cluster-limits mempool tx view)
+      (unless ok (return-from accept-to-mempool (values :invalid err))))
+    ;; 9) Commit: remove conflicts, insert tx, emit TransactionAddedToMempool.
+    (when conflicts (mempool-remove-recursive mempool conflicts :replaced))
+    (mempool-insert mempool tx :view view :fee fee :size size)
+    (emit-validation-signal :transaction-added-to-mempool tx)
+    (values :ok nil)))
+```
+
+### `is-standard-tx`
+
+```lisp
+(defun is-standard-tx (tx mempool-config)
+  "Pre-input policy. Returns (VALUES OK REASON)."
+  (cond
+    ((not (member (tx-version tx) (mempool-allowed-tx-versions mempool-config)))
+     (values nil :tx-version-not-standard))
+    ((> (tx-weight tx) +max-standard-tx-weight+)
+     (values nil :tx-too-large))
+    ((some (lambda (in)
+             (or (> (length (txin-script-sig in)) +max-standard-scriptsig-size+)
+                 (not (script-push-only-p (txin-script-sig in)))))
+           (tx-inputs tx))
+     (values nil :scriptsig-not-pushonly-or-too-large))
+    (t
+     (let ((op-return-count 0))
+       (dolist (out (tx-outputs tx))
+         (unless (is-standard-script-pubkey-p (txout-script-pubkey out))
+           (return-from is-standard-tx (values nil :scriptpubkey-not-standard)))
+         (when (op-return-p (txout-script-pubkey out))
+           (incf op-return-count)
+           (when (> (op-return-data-size (txout-script-pubkey out))
+                    +max-op-return-relay+)
+             (return-from is-standard-tx (values nil :op-return-too-large))))
+         (when (is-dust-p out (mempool-dust-relay-fee mempool-config))
+           (return-from is-standard-tx (values nil :dust))))
+       (when (> op-return-count 1)
+         (return-from is-standard-tx (values nil :multi-op-return)))
+       (values t nil)))))
+```
+
+### RBF eligibility (BIP125 + full-RBF + TRUC)
+
+```lisp
+(defun check-rbf-eligibility (mempool replacement conflicts)
+  "BIP125 + full-RBF rules. Returns (VALUES OK REASON)."
+  (let* ((full-rbf-enabled (mempool-full-rbf-p mempool))
+         (any-signaling
+           (some (lambda (tx)
+                   (some (lambda (in) (< (txin-sequence in) #xfffffffe))
+                         (tx-inputs tx)))
+                 conflicts)))
+    (cond
+      ;; BIP125 rule 1: must signal (unless full-RBF is on).
+      ((and (not full-rbf-enabled) (not any-signaling))
+       (values nil :replacement-not-signaled))
+      ;; Number of evicted txs cap.
+      ((> (count-descendants-of-set mempool conflicts)
+          +max-bip125-replacement-candidates+)
+       (values nil :too-many-replacements))
+      ;; Feerate must strictly exceed each replaced.
+      ((let ((repl-feerate (tx-feerate replacement)))
+         (some (lambda (tx) (<= repl-feerate (tx-feerate tx))) conflicts))
+       (values nil :replacement-not-higher-feerate))
+      ;; Absolute fee must cover relay of replacement on top of sum-of-replaced.
+      ((< (tx-fee replacement)
+          (+ (reduce #'+ conflicts :key #'tx-fee)
+             (mempool-min-relay-fee-for replacement)))
+       (values nil :replacement-fee-too-low))
+      ;; Pin defence: no new unconfirmed parents that weren't in the originals.
+      ((replacement-introduces-new-unconfirmed-parent-p mempool replacement conflicts)
+       (values nil :replacement-adds-new-parent))
+      ;; TRUC mixing.
+      ((not (truc-compatible-p replacement conflicts))
+       (values nil :truc-mismatch))
+      (t (values t nil)))))
+```
+
+### Cluster linearization (conceptual)
+
+For each cluster (connected component under "spends" relation):
+
+```
+linearize(cluster):
+  while cluster non-empty:
+    chunk ← highest-feerate topologically-prefix subset of cluster
+    emit chunk
+    remove chunk from cluster
+```
+
+Chunks are emitted in monotonically-decreasing feerate order; the union of clusters is merge-sorted by chunk feerate to give the mempool's global linearization. Block-template construction = prefix of this linearization that fits in `MAX_BLOCK_WEIGHT`. Eviction = suffix.
+
+The "highest-feerate prefix" subproblem is solved by an LP relaxation in `cluster_linearize.h`. Implementing in CL is a moderate undertaking (~300 lines). First milestone: use a simpler "highest ancestor-feerate" approximation; replace later.
+
+### Eviction-by-chunk-feerate
+
+```lisp
+(defun mempool-trim-to-size (mempool target-bytes)
+  "Evict chunks from the lowest-feerate end until usage ≤ TARGET-BYTES.
+   Returns the list of evicted txids."
+  (let ((evicted '()))
+    (loop while (> (mempool-bytes-used mempool) target-bytes) do
+      (let ((lowest-chunk (lowest-feerate-chunk mempool)))
+        (when (null lowest-chunk) (return))
+        (dolist (tx lowest-chunk)
+          (push (compute-txid tx) evicted)
+          (mempool-remove-recursive mempool (list tx) :size-limit))))
+    (nreverse evicted)))
+```
+
+### Reorg handling
+
+```lisp
+(defun reapply-disconnected-txs (mempool disconnected-txs chainstate)
+  "After a reorg, try to re-accept each tx from disconnected blocks.
+   Some will fail (the new chain double-spends them, or they're stale)."
+  (let ((failed '()))
+    (dolist (tx disconnected-txs)
+      (multiple-value-bind (status err)
+          (accept-to-mempool mempool tx chainstate)
+        (when (not (eq status :ok))
+          (push (cons tx err) failed))))
+    failed))
+```
+
+## Edge cases (explicit enumeration)
+
+1. **A tx that becomes invalid after a reorg**: e.g. its parent was double-spent in the new chain. Drop silently on the re-acceptance attempt.
+2. **A child of an evicted parent**: the eviction is recursive — children leave with the parent.
+3. **`feerate` measured per virtual byte, not byte**: virtual size = `weight / 4`. Always confirm which you're dividing by.
+4. **`MAX_STANDARD_TX_WEIGHT = 400 000`**: 1/10 of `MAX_BLOCK_WEIGHT`. A tx larger than this is policy-rejected even if consensus-valid.
+5. **Dust threshold is fee-rate dependent**: `(out_size + estimated_input_size) * dust_relay_fee / 1000`. If the relay fee changes, dust threshold changes.
+6. **`OP_RETURN` output limit**: at most 1 per tx by default, ≤ 80 bytes of data. Some node operators relax via `-acceptnonstdtxn`.
+7. **P2WSH "bare" scripts**: a bare multisig (`OP_2 ... OP_3 OP_CHECKMULTISIG`) in a P2WSH script is non-standard at the *witness*-script-size limit (only 3 keys for bare-multisig standardness, vs 20 for consensus). Confusing because the rule applies to witness scripts but isn't a consensus rule.
+8. **A tx whose script verifies under MANDATORY_FLAGS but fails STANDARD_FLAGS**: rejected by mempool, accepted in a block.
+9. **The reverse — script fails MANDATORY_FLAGS but a peer relayed it**: never happens for honest peers; impossible by construction.
+10. **`prioritisetransaction` RPC**: adds a manual fee delta. Not a real fee — just affects the linearization for our local block template.
+11. **A package where the parent is in the mempool but the child arrives via P2P**: the child enters the orphan pool (in net_processing); when the parent is confirmed/relayed, the child is reconsidered.
+12. **Mempool expiry**: `DEFAULT_MEMPOOL_EXPIRY = 336h` (2 weeks). Txs older than this are dropped on the periodic trim.
+13. **`mempool.dat` save format mismatch**: on version upgrade, dump-and-skip vs partial-load. Bitcoin Core skips on incompatible version; we should too.
+14. **TRUC restrictions**: tx version 3 — max 2 txs in a cluster (1 parent, 1 child), tighter weight cap, and a more permissive RBF. Defer.
+15. **Cluster linearization equality vs strictly-better**: two linearizations may be incomparable (curves cross). The replacement-feerate-diagram check defines "strictly better" — must be Bitcoin Core-bit-identical.
+
+## Test corpus
+
+| Source | What |
+|--------|------|
+| `src/test/data/replace_by_fee_*.json` (if present) | Replacement scenarios. |
+| BIP125 test vectors | Specific signaling and replacement edges. |
+| Regtest mempool diff | Submit identical txs to Lisp impl + Core, compare `getrawmempool`, `getmempoolinfo`, `getmempoolentry` per tx. |
+| Reorg-replay-mempool | Mine 5 blocks of txs in Core, generate a 6-block competing chain, force reorg, expect mempool to re-fill with un-double-spent txs. |
+| Property test | For a random sequence of accept/replace/evict operations, mempool size invariants hold (no negative size, no orphan parents, conflict map consistent). |
+| Standardness | A curated list of "non-standard but consensus-valid" txs (huge `OP_RETURN`, non-push-only scriptSig, etc.) — Lisp impl must reject from mempool but accept in a block. |
+
 ## Invariants & assumptions
 
 1. **Mempool acceptance is independent of consensus**: a tx may be valid for the next block (`MANDATORY_*`) but rejected by mempool policy. Never the reverse.

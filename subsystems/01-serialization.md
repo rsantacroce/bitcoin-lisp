@@ -209,6 +209,228 @@ A Lisp port should provide an equivalent `(serialize-size obj)` function. The na
 
 These limits are *deserialization* defenses, not consensus rules — they prevent OOM on malicious input. Consensus has its own (tighter) limits applied after deserialization.
 
+## Algorithms (Lisp pseudocode)
+
+### CompactSize write
+
+```lisp
+(defun write-compact-size (stream n)
+  "Write a CompactSize-encoded length prefix to STREAM. N must be a
+   non-negative integer ≤ 2^64-1."
+  (declare (type (unsigned-byte 64) n))
+  (cond
+    ((< n 253)
+     (write-byte n stream))
+    ((<= n #xFFFF)
+     (write-byte 253 stream)
+     (write-le-uint16 n stream))
+    ((<= n #xFFFFFFFF)
+     (write-byte 254 stream)
+     (write-le-uint32 n stream))
+    (t
+     (write-byte 255 stream)
+     (write-le-uint64 n stream))))
+```
+
+### CompactSize read (with canonical-encoding check)
+
+```lisp
+(define-condition non-canonical-compact-size (consensus-error) ())
+(define-condition compact-size-too-large    (consensus-error) ())
+
+(defun read-compact-size (stream &key (range-check t))
+  "Read a CompactSize-encoded length. Signals NON-CANONICAL-COMPACT-SIZE
+   if the encoding is not the shortest form, and COMPACT-SIZE-TOO-LARGE
+   if RANGE-CHECK is true and the value exceeds +max-size+."
+  (let ((tag (read-byte stream)))
+    (let ((n (cond
+               ((< tag 253) tag)
+               ((= tag 253)
+                (let ((v (read-le-uint16 stream)))
+                  (when (< v 253)
+                    (error 'non-canonical-compact-size))
+                  v))
+               ((= tag 254)
+                (let ((v (read-le-uint32 stream)))
+                  (when (< v #x10000)
+                    (error 'non-canonical-compact-size))
+                  v))
+               (t                            ; tag = 255
+                (let ((v (read-le-uint64 stream)))
+                  (when (< v #x100000000)
+                    (error 'non-canonical-compact-size))
+                  v)))))
+      (when (and range-check (> n +max-size+))
+        (error 'compact-size-too-large))
+      n)))
+
+(defconstant +max-size+ #x02000000)         ; 32 MiB — see src/serialize.h:34
+```
+
+### Transaction serialize (BIP141-aware)
+
+```lisp
+(defun serialize-transaction (tx stream &key (witness :auto))
+  "Serialize TX to STREAM. WITNESS is :ALWAYS, :NEVER, or :AUTO (include
+   witness data iff any input has a non-empty witness)."
+  (let ((include-witness
+          (ecase witness
+            (:always t)
+            (:never  nil)
+            (:auto   (some #'non-empty-witness-p (tx-inputs tx))))))
+    (write-le-uint32 (tx-version tx) stream)
+    (when include-witness
+      (write-byte 0 stream)                  ; marker
+      (write-byte 1 stream))                 ; flags (only bit 0 defined)
+    (write-compact-size (length (tx-inputs tx)) stream)
+    (dolist (in (tx-inputs tx))
+      (serialize-outpoint   (txin-prevout in)    stream)
+      (write-var-bytes      (txin-script-sig in) stream)
+      (write-le-uint32      (txin-sequence in)   stream))
+    (write-compact-size (length (tx-outputs tx)) stream)
+    (dolist (out (tx-outputs tx))
+      (write-le-int64       (txout-value out)         stream)
+      (write-var-bytes      (txout-script-pubkey out) stream))
+    (when include-witness
+      (dolist (in (tx-inputs tx))
+        (serialize-witness-stack (txin-witness in) stream)))
+    (write-le-uint32 (tx-locktime tx) stream)))
+```
+
+### Transaction deserialize (with marker disambiguation)
+
+```lisp
+(defun deserialize-transaction (stream &key (allow-witness t))
+  "Read a serialized transaction from STREAM. Detects the SegWit marker
+   sequence and reads the witness section accordingly. Signals
+   SUPERFLUOUS-WITNESS-RECORD if flags=1 but all witnesses are empty,
+   and UNKNOWN-TX-FLAGS for any flag bit other than 1."
+  (let ((version (read-le-uint32 stream))
+        flags
+        vin
+        vout)
+    (setf vin (read-vector-of #'deserialize-txin stream))
+    (cond
+      ((and allow-witness (null vin))
+       ;; SegWit marker: vin was actually the 0x00 marker; flags follow.
+       (setf flags (read-byte stream))
+       (unless (= (logand flags 1) flags)
+         (error 'unknown-tx-flags :flags flags))
+       (setf vin  (read-vector-of #'deserialize-txin stream)
+             vout (read-vector-of #'deserialize-txout stream)))
+      (t
+       (setf vout (read-vector-of #'deserialize-txout stream))))
+    (when (and flags (= (logand flags 1) 1))
+      (dolist (in vin)
+        (setf (txin-witness in)
+              (read-vector-of #'read-var-bytes stream)))
+      (unless (some #'non-empty-witness-p vin)
+        (error 'superfluous-witness-record)))
+    (let ((locktime (read-le-uint32 stream)))
+      (make-transaction :version  version
+                        :inputs   vin
+                        :outputs  vout
+                        :locktime locktime))))
+```
+
+### HashWriter (streaming SHA256d)
+
+```lisp
+(defstruct hash-writer
+  (state (sha256-init) :type sha256-state))
+
+(defun hash-writer-update (hw bytes)
+  (sha256-update (hash-writer-state hw) bytes))
+
+(defun hash-writer-finalize-sha256 (hw)
+  "Single SHA-256 of all bytes written. Used for BIP340 tagged hashes."
+  (sha256-final (hash-writer-state hw)))
+
+(defun hash-writer-finalize (hw)
+  "Double SHA-256 (SHA256d) of all bytes written. Used for txid, wtxid,
+   block hash, merkle nodes."
+  (sha256 (hash-writer-finalize-sha256 hw)))
+
+(defmacro with-hash-writer ((var) &body body)
+  `(let ((,var (make-hash-writer)))
+     ,@body
+     (hash-writer-finalize ,var)))
+
+;; Example: txid computation
+(defun compute-txid (tx)
+  (with-hash-writer (hw)
+    (serialize-transaction tx (make-hash-sink hw) :witness :never)))
+```
+
+### Tagged hash with precomputed midstate (BIP340)
+
+```lisp
+(defun make-tagged-hasher (tag)
+  "Precompute the SHA-256 midstate after SHA256(tag) || SHA256(tag).
+   Returns a thunk that, given a message, computes the tagged hash."
+  (let* ((tag-hash (sha256 (string-to-octets tag :ascii)))
+         (prefix   (concatenate '(simple-array (unsigned-byte 8) (*))
+                                tag-hash tag-hash))
+         (midstate (sha256-state-after prefix)))
+    (lambda (msg)
+      (let ((state (copy-sha256-state midstate)))
+        (sha256-update state msg)
+        (sha256-final state)))))
+
+(defvar +tagged-tapsighash+ (make-tagged-hasher "TapSighash"))
+(defvar +tagged-tapleaf+    (make-tagged-hasher "TapLeaf"))
+(defvar +tagged-tapbranch+  (make-tagged-hasher "TapBranch"))
+(defvar +tagged-taptweak+   (make-tagged-hasher "TapTweak"))
+```
+
+### SizeComputer-equivalent
+
+```lisp
+(defstruct size-sink
+  (count 0 :type (unsigned-byte 64)))
+
+(defmethod write-bytes ((sink size-sink) bytes)
+  (incf (size-sink-count sink) (length bytes)))
+
+(defun serialized-size (obj)
+  "Compute the serialized size of OBJ without allocating a buffer."
+  (let ((sink (make-size-sink)))
+    (serialize obj sink)
+    (size-sink-count sink)))
+```
+
+## Edge cases (explicit enumeration)
+
+Bugs in this layer manifest as wrong hashes, which silently fork the chain. Tests for each must be in the suite from day one.
+
+1. **CompactSize non-canonical encodings**: `0xFD 0x00 0x00`, `0xFD 0x01 0x00`, …, `0xFD 0xFC 0x00` must all be rejected. Same pattern for 0xFE / 0xFF prefixes.
+2. **CompactSize > `MAX_SIZE`** in container-length contexts: must error.
+3. **Empty `vin` with witness flag = 1**: legal SegWit *marker* placement; reader must reinterpret as marker+flags. **Empty vin without flag**: legal pre-SegWit "empty" tx (should still error later on consensus grounds).
+4. **`flags` byte with any bit other than bit 0 set**: must be rejected with `UNKNOWN_TX_FLAGS`.
+5. **`flags=1` but all witness stacks empty**: must be rejected as `SUPERFLUOUS_WITNESS_RECORD`.
+6. **A SegWit tx with `vin = []`** is malformed because the marker-disambiguation breaks (you can't tell marker+flags from real empty-vin). Consensus rejects empty-vin txs at a higher level, but the deserializer must not crash.
+7. **Trailing bytes after a transaction** in a network message: must be detected (the caller knows how many bytes the transport gave them).
+8. **`uint256` byte order**: little-endian in memory and on the wire; reversed only for human display. Confirm with the genesis block hash: as a hex string for display, the leading zeros come on the *left*; in the file on disk and in network messages, they come on the *right*.
+9. **txid is computed without witness** even for a witness transaction; wtxid is computed with witness. They MUST give the same result for non-witness transactions.
+10. **Coinbase wtxid is defined as `0x0000…0000`** (NOT computed) — the witness merkle root uses this convention.
+11. **`CScript` is a length-prefixed byte string** (`var_bytes`) — the script bytes themselves are not CompactSize-prefixed internally.
+12. **Length-zero `var_bytes`**: legal; serializes as just the byte `0x00`. Tests must cover (e.g. P2SH `scriptSig = empty + redeem` patterns).
+13. **`CTxOut::nValue = -1` is the sentinel** for "spent / cleared" in `CCoinsView` semantics (doc 06) — never appears on the wire but may appear in chainstate-internal serialization paths.
+14. **`CBlockLocator::nVersion = 70016`** is hard-coded; readers must accept any value but not change behavior on it.
+15. **Hash of a missing or unknown tag** in `TaggedHash` is still a valid 32-byte value — the function is total. Tag mismatches manifest as wrong sighashes (silent failure), so tests must pin the tag strings.
+
+## Test corpus
+
+| Source | What it exercises |
+|--------|-------------------|
+| `src/test/data/script_tests.json` | Script execution; indirectly exercises tx serialization for sighash. |
+| `src/test/data/sighash.json` | Legacy and BIP143 sighash byte streams. |
+| `src/test/data/tx_valid.json` / `tx_invalid.json` | Tx-level acceptance. Each entry includes the raw tx bytes — round-trip them. |
+| BIP143 / BIP341 vectors | Witness sighash, Taproot sighash. |
+| Genesis block | Byte-exact serialization of the canonical first block. |
+| Random mainnet block (e.g. #500000) | Full block round-trip; assert `block_hash(deserialize(b)) == known_hash`. |
+| Property test | For random tx/block, `serialize(deserialize(b)) == b` AND `hash(serialize(t)) == known_txid`. |
+
 ## Invariants & assumptions
 
 1. **Byte-exact round trip.** `serialize(deserialize(b)) == b` for every well-formed input. Tested by the `BasicFuzzer` family in `src/test/fuzz/`.

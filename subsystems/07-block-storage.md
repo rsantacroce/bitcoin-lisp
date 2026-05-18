@@ -156,6 +156,180 @@ LevelDB is single-process — only one bitcoin instance may have any of these DB
 - `AutoFile` — owning, fclose on destruction; can chain to a Hasher to compute on-the-fly checksum.
 - `BufferedFile` — readahead buffer for sequential reads (used by `ReadBlock`).
 
+## Algorithms (Lisp pseudocode)
+
+### Write a block to disk
+
+```lisp
+(defun write-block (blockman block height)
+  "Append BLOCK to the current blk file, opening a new one if needed.
+   Returns (file-num, position) — the location at which the block starts."
+  (let* ((serialized (serialize-block block :witness :auto))
+         (frame-size (+ 4 4 (length serialized))))  ; magic + length + body
+    (multiple-value-bind (file-num pos)
+        (find-next-block-pos blockman frame-size height (block-time block))
+      (with-blk-file-stream (s blockman file-num :append t)
+        (file-position s pos)
+        (write-bytes s (blockman-network-magic blockman))   ; 4 bytes
+        (write-le-uint32 s (length serialized))             ; 4 bytes
+        (write-bytes s (xor-with-obfuscation-key serialized blockman))
+        (finish-output s))
+      (update-block-file-info blockman file-num
+                              :add-size frame-size
+                              :height height
+                              :time (block-time block))
+      (values file-num pos))))
+```
+
+### Read a block from disk
+
+```lisp
+(defun read-block (blockman pos)
+  "Open the blk file at POS, read magic + length, then the body."
+  (with-blk-file-stream (s blockman (flatfile-pos-file pos))
+    (file-position s (flatfile-pos-pos pos))
+    (let ((magic (read-bytes s 4)))
+      (unless (equalp magic (blockman-network-magic blockman))
+        (error "Block file framing magic mismatch at ~A" pos)))
+    (let* ((len (read-le-uint32 s))
+           (obfuscated (read-bytes s len))
+           (body (xor-with-obfuscation-key obfuscated blockman)))
+      (deserialize-block (make-byte-stream body)))))
+```
+
+### XOR obfuscation
+
+```lisp
+(defun xor-with-obfuscation-key (bytes blockman)
+  "XOR every byte with the rotating obfuscation key. Idempotent — call again
+   to undo. If no key is set (legacy data dir), returns BYTES unchanged."
+  (let ((key (blockman-obfuscation-key blockman)))
+    (cond
+      ((null key) bytes)
+      (t (let* ((klen (length key))
+                (out (make-array (length bytes)
+                                 :element-type '(unsigned-byte 8))))
+           (loop for i below (length bytes) do
+             (setf (aref out i)
+                   (logxor (aref bytes i) (aref key (mod i klen)))))
+           out)))))
+```
+
+### Reindex (recover blocks from blk files without index)
+
+```lisp
+(defun reindex-blocks (blockman validator)
+  "Walk every blk*.dat in order, find each block by magic-byte scan,
+   parse, validate, connect."
+  (loop for file-num from 0
+        for path = (blk-file-path blockman file-num)
+        while (file-exists-p path)
+        do (with-blk-file-stream (s blockman file-num :read-only t)
+             (loop while (not (stream-at-eof-p s)) do
+               (scan-for-magic s (blockman-network-magic blockman))
+               (let* ((len (read-le-uint32 s))
+                      (body (xor-with-obfuscation-key (read-bytes s len)
+                                                      blockman))
+                      (block (deserialize-block (make-byte-stream body))))
+                 (process-new-block validator block
+                                    :force-processing t
+                                    :min-pow-checked t))))))
+
+(defun scan-for-magic (stream magic)
+  "Advance STREAM until we see the magic bytes (or EOF). Tolerant to
+   trailing zeros from preallocation."
+  (let ((window (make-array (length magic) :element-type '(unsigned-byte 8))))
+    (loop until (equalp window magic) do
+      (let ((b (read-byte stream nil :eof)))
+        (when (eq b :eof) (return-from scan-for-magic nil))
+        (rotate-left window)
+        (setf (aref window (1- (length magic))) b)))))
+```
+
+### Undo write/read
+
+```lisp
+(defun write-undo (blockman block-undo prev-block-hash)
+  "Append block-undo to the current rev file, with a SHA256d checksum
+   binding it to the parent block hash."
+  (let* ((body  (serialize-block-undo block-undo))
+         (chksum (sha256d (concatenate 'octet-vector prev-block-hash body))))
+    (multiple-value-bind (file-num pos)
+        (find-next-undo-pos blockman (+ 4 4 (length body) 32))
+      (with-rev-file-stream (s blockman file-num :append t)
+        (file-position s pos)
+        (write-bytes s (blockman-network-magic blockman))
+        (write-le-uint32 s (length body))
+        (write-bytes s (xor-with-obfuscation-key body blockman))
+        (write-bytes s chksum))                  ; checksum NOT obfuscated
+      (values file-num pos))))
+
+(defun read-undo (blockman pos prev-block-hash)
+  (with-rev-file-stream (s blockman (flatfile-pos-file pos))
+    (file-position s (flatfile-pos-pos pos))
+    (read-bytes s 4)                              ; skip magic
+    (let* ((len (read-le-uint32 s))
+           (body (xor-with-obfuscation-key (read-bytes s len) blockman))
+           (chksum (read-bytes s 32))
+           (expected (sha256d (concatenate 'octet-vector prev-block-hash body))))
+      (unless (equalp chksum expected)
+        (error "Undo file checksum mismatch — file corruption or wrong prev hash"))
+      (deserialize-block-undo (make-byte-stream body)))))
+```
+
+### Pruning
+
+```lisp
+(defun prune-block-files (blockman keep-tip-window prune-target-bytes)
+  "Delete blk and rev files whose entire content is below the tip's
+   KEEP-TIP-WINDOW depth, until disk usage drops below PRUNE-TARGET-BYTES."
+  (let ((files-to-delete '()))
+    (loop for info in (blockman-blockfile-info blockman)
+          for file-num from 0
+          when (< (cblockfileinfo-height-last info)
+                  (- (chain-tip-height blockman) keep-tip-window))
+          do (push file-num files-to-delete))
+    ;; Sort by height — delete oldest first.
+    (setf files-to-delete (sort files-to-delete #'<))
+    (let ((freed 0))
+      (loop while (and files-to-delete
+                       (> (current-disk-usage blockman)
+                          prune-target-bytes))
+            do (let ((file-num (pop files-to-delete)))
+                 (delete-file (blk-file-path blockman file-num))
+                 (delete-file (rev-file-path blockman file-num))
+                 (incf freed (cblockfileinfo-size
+                              (elt (blockman-blockfile-info blockman) file-num)))
+                 (mark-block-file-pruned blockman file-num)))
+      freed)))
+```
+
+## Edge cases (explicit enumeration)
+
+1. **Magic-byte appearance in block payload**: extremely rare but possible (it's just 4 bytes). Reindex scan must read length and skip *the full block*, not just continue byte-by-byte after the first magic match.
+2. **Preallocation padding**: blk files are preallocated in 16 MiB chunks. The "used size" is tracked in `CBlockFileInfo`; trailing bytes after the used size may be NUL or stale data. Reindex must respect file-info bounds.
+3. **Partial write on crash**: a block is written before its index entry is updated. On startup with a corrupted final block, the block-index DB doesn't know about it; reindex finds and re-applies. Don't assume blk + index are atomically consistent.
+4. **Undo file written before the block is committed**: same recovery — if the rev entry exists but the corresponding block-index entry is missing, the rev entry is orphaned. Acceptable since undo is only read during disconnect, never during forward play.
+5. **Obfuscation key absent**: pre-0.10 data dirs (or freshly created without obfuscation). Treat missing key as "no XOR" — don't apply, don't error.
+6. **`MAX_BLOCKFILE_SIZE` (128 MiB)**: a single block ≥ this size is a consensus violation anyway (`MAX_BLOCK_WEIGHT = 4M`), but defensively `find-next-block-pos` should error rather than overflow.
+7. **`nFile` is signed `int32_t`**: a `-1` value means "unknown / not yet on disk." Sentinel for `CBlockIndex` entries whose body hasn't been received.
+8. **Cross-file blocks**: a single block never spans two files. If the current file can't fit, the entire block goes to a new file.
+9. **LevelDB cursor iteration order = byte lex order**: when walking the `b` prefix to rebuild the block index, results are NOT in height order. Sort after the load.
+10. **Read errors from LevelDB**: wrapped by `CCoinsViewErrorCatcher` to abort the node. The Lisp impl should do the same — a DB-read error during validation is unrecoverable; surface immediately rather than continue and possibly corrupt chainstate.
+11. **Pruning with active indexes**: blocked by pruning protection — an enabled txindex/coinstats/blockfilter must finish indexing past the prune horizon before files are deletable.
+12. **Reindex after prune**: requires the blk files; pruning destroyed them. The Lisp impl should refuse `--reindex` if the prune horizon is set.
+
+## Test corpus
+
+| Source | What |
+|--------|------|
+| Round-trip on regtest | Mine 1000 blocks via Core's `generate`, then read the blk files with the Lisp impl, and assert every block hash matches. |
+| `xor.dat` honoring | Take a real Bitcoin Core data dir, load the obfuscation key from `<datadir>/blocks/xor.dat`, read a block, and assert the body deserializes to a valid block. |
+| Reindex from corrupted index | Move/delete `blocks/index/` and re-run; node should rebuild from blk files. |
+| Crash-recovery sim | Truncate a blk file mid-block, restart, expect graceful recovery (drop the partial block; reindex regenerates). |
+| Property test | Round-trip every `CBlockUndo`: write, read, compare bytes. |
+| Disk-format compatibility | A Lisp node started on an existing Core data dir should pass `getblockheader <tip-hash>` agreement with Core run on the same dir. |
+
 ## Invariants & assumptions
 
 1. **Block files are append-only** in steady state. A reindex rewrites them but never modifies in place.

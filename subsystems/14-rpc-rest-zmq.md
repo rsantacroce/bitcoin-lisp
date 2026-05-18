@@ -160,6 +160,249 @@ return v;
 
 A Lisp port can use any JSON library (e.g. `cl-json`, `yason`) since the on-wire format is plain JSON. No need to match UniValue's internal representation.
 
+## Algorithms (Lisp pseudocode)
+
+### HTTP server skeleton
+
+```lisp
+(defun start-rpc-server (node-context &key
+                                       (bind-addr "127.0.0.1")
+                                       (port 8332)
+                                       (cookie-file "<datadir>/.cookie"))
+  "Start a libevent-equivalent HTTP server backed by N worker threads."
+  (let ((server (make-http-server :bind-addr bind-addr :port port
+                                  :n-threads (or (getenv "RPCTHREADS") 4)
+                                  :auth-fn (make-auth-checker cookie-file))))
+    (set-http-handler server "/"
+                      (lambda (req)
+                        (dispatch-jsonrpc node-context req)))
+    (set-http-handler server "/rest/"
+                      (lambda (req)
+                        (dispatch-rest node-context req)))
+    (set-http-handler server "/wallet/"
+                      (lambda (req)
+                        (dispatch-wallet node-context req)))
+    (http-server-start server)
+    server))
+```
+
+### JSON-RPC dispatcher
+
+```lisp
+(define-condition rpc-error (error)
+  ((code    :initarg :code    :reader rpc-error-code)
+   (message :initarg :message :reader rpc-error-message)))
+
+(defparameter +rpc-error-codes+
+  '(:misc-error           -1
+    :forbidden            -2
+    :type-error           -3
+    :invalid-address-or-key -5
+    :out-of-memory        -7
+    :invalid-parameter    -8
+    :database-error       -20
+    :deserialization-error -22
+    :verify-error         -25
+    :verify-already-in-chain -27
+    :in-warmup            -28
+    :method-not-found     -32601
+    :invalid-request      -32600))
+
+(defun dispatch-jsonrpc (node-context request)
+  "Parse a JSON-RPC request, dispatch to the handler, return a JSON-RPC
+   response. Errors signaled as RPC-ERROR are converted to error responses."
+  (handler-case
+      (let* ((body (read-request-body request))
+             (json (parse-json body))
+             (method (gethash "method" json))
+             (params (gethash "params" json))
+             (id     (gethash "id" json))
+             (handler (gethash method *rpc-handlers*)))
+        (unless handler
+          (error 'rpc-error :code :method-not-found
+                            :message (format nil "Method ~A not found" method)))
+        (let ((result (funcall handler node-context params)))
+          (json-response
+            `(("result" . ,result)
+              ("error" . nil)
+              ("id"    . ,id)))))
+    (rpc-error (e)
+      (json-response
+        `(("result" . nil)
+          ("error" . (("code" . ,(getf +rpc-error-codes+ (rpc-error-code e)))
+                      ("message" . ,(rpc-error-message e))))
+          ("id" . ,(or (and request (gethash "id" (parse-json (read-request-body request))))
+                       :null)))))
+    (error (e)
+      ;; Unhandled — convert to misc-error.
+      (json-response
+        `(("result" . nil)
+          ("error" . (("code" . ,(getf +rpc-error-codes+ :misc-error))
+                      ("message" . ,(princ-to-string e))))
+          ("id" . :null))))))
+```
+
+### `defrpc` macro sketch
+
+```lisp
+(defparameter *rpc-handlers* (make-hash-table :test 'equal))
+
+(defmacro defrpc (name (&rest params) &body body)
+  "Define an RPC handler. PARAMS is a list of (name type doc) triples.
+   The expanded function receives NODE-CONTEXT and the JSON parameter
+   object; it parses + validates inputs against the declared types,
+   then runs BODY."
+  (let ((handler-name (intern (concatenate 'string "RPC-"
+                                            (string-upcase (symbol-name name))))))
+    `(progn
+       (defun ,handler-name (node-context params)
+         (let ,(loop for (pname ptype) in params
+                     collect `(,pname (parse-rpc-param ',pname ,ptype params)))
+           (declare (ignorable node-context ,@(mapcar #'first params)))
+           ,@body))
+       (setf (gethash ,(string-downcase (symbol-name name)) *rpc-handlers*)
+             #',handler-name))))
+
+;; Usage:
+(defrpc getblockcount ()
+  (chain-tip-height (node-context-chainman node-context)))
+
+(defrpc getblock ((hash uint256) (verbosity integer))
+  (let ((block-index (lookup-block-hash (node-context-chainman node-context) hash)))
+    (case verbosity
+      (0 (octets-to-hex (serialize-block-bytes block-index)))
+      (1 (serialize-block-json-without-txs block-index))
+      (2 (serialize-block-json-with-txs block-index))
+      (t (error 'rpc-error :code :invalid-parameter
+                            :message "verbosity must be 0, 1, or 2")))))
+```
+
+### HMAC-SHA256 cookie auth
+
+```lisp
+(defun make-auth-checker (cookie-file)
+  "Return a function (USER, PASS) -> bool that validates against either
+   the cookie file or the configured rpcauth entries."
+  (let ((cookie (when (file-exists-p cookie-file)
+                  (with-open-file (s cookie-file)
+                    (read-line s)))))
+    (lambda (user pass)
+      (or (and cookie
+               (string= (format nil "~A:~A" user pass) cookie))
+          (some (lambda (rpcauth)
+                  (rpcauth-matches-p rpcauth user pass))
+                (rpcauth-entries))))))
+
+(defun rpcauth-matches-p (entry user pass)
+  "rpcauth format: user:salt$hash where hash = hex(HMAC-SHA256(salt, pass))."
+  (destructuring-bind (entry-user salt+hash) (split entry ":")
+    (destructuring-bind (salt expected-hash) (split salt+hash "$")
+      (and (string= user entry-user)
+           (string= (bytes-to-hex (hmac-sha256 (hex-to-bytes salt)
+                                                (string-to-bytes pass)))
+                    expected-hash)))))
+```
+
+### Long-polling
+
+```lisp
+(defrpc waitfornewblock ((timeout integer))
+  "Block until a new block arrives or TIMEOUT seconds pass."
+  (let ((mutex (bordeaux-threads:make-lock))
+        (cv    (bordeaux-threads:make-condition-variable))
+        (notified nil))
+    (let ((handler
+            (lambda (block index)
+              (declare (ignore block index))
+              (bordeaux-threads:with-lock-held (mutex)
+                (setf notified t)
+                (bordeaux-threads:condition-notify cv)))))
+      (subscribe-validation :updated-tip handler)
+      (unwind-protect
+           (bordeaux-threads:with-lock-held (mutex)
+             (unless notified
+               (bordeaux-threads:condition-wait cv mutex :timeout timeout))
+             (chain-tip-info (node-context-chainman node-context)))
+        (unsubscribe-validation handler)))))
+```
+
+### ZMQ publisher
+
+```lisp
+(defun start-zmq-publisher (node-context &key bind-addrs)
+  "Start a ZMQ pub socket for each configured topic."
+  (let* ((ctx (zmq:context))
+         (sockets (mapcar (lambda (spec)
+                            (destructuring-bind (topic addr) spec
+                              (let ((s (zmq:socket ctx :pub)))
+                                (zmq:bind s addr)
+                                (cons topic s))))
+                          bind-addrs))
+         (sequence (make-hash-table :test 'equal)))   ; topic → sequence number
+    (subscribe-validation :block-connected
+                          (lambda (role block index)
+                            (declare (ignore role index))
+                            (dolist (entry sockets)
+                              (case (car entry)
+                                (:hashblock
+                                 (zmq-publish (cdr entry) "hashblock"
+                                              (block-hash block) sequence))
+                                (:rawblock
+                                 (zmq-publish (cdr entry) "rawblock"
+                                              (serialize-block-bytes block) sequence))))))
+    sockets))
+```
+
+### REST URL routing
+
+```lisp
+(defun dispatch-rest (node-context request)
+  (let ((path (request-path request)))
+    (cond
+      ((cl-ppcre:scan "^/rest/tx/([0-9a-f]{64})\\.(hex|bin|json)$" path)
+       (multiple-value-bind (_ groups) (cl-ppcre:scan-to-strings ".+" path)
+         (declare (ignore _))
+         (rest-get-tx node-context (aref groups 0) (aref groups 1))))
+      ((cl-ppcre:scan "^/rest/block/([0-9a-f]{64})\\.(hex|bin|json)$" path)
+       ...)
+      ((cl-ppcre:scan "^/rest/headers/(\\d+)/([0-9a-f]{64})\\.(hex|bin|json)$" path)
+       ...)
+      ((cl-ppcre:scan "^/rest/chaininfo\\.json$" path)
+       (json-response (chaininfo node-context)))
+      ((cl-ppcre:scan "^/rest/getutxos" path)
+       (rest-getutxos node-context (request-query request)))
+      (t (http-not-found request)))))
+```
+
+## Edge cases (explicit enumeration)
+
+1. **JSON-RPC batched request** (`[ {req1}, {req2}, ... ]`): per spec, must return an array of responses in matching order. Many clients use this.
+2. **HTTP `Content-Type: application/json-rpc`**: accept this in addition to `application/json`.
+3. **Malformed JSON body**: return HTTP 400 with a JSON-RPC error response, not a 500.
+4. **`id: null`**: notification mode (no response expected). Per spec, still process the request but don't reply.
+5. **`id` field omitted**: behave as `id: null`.
+6. **`params` field omitted**: behave as `params: []`.
+7. **Auth fail**: return HTTP 401 with `WWW-Authenticate: Basic realm="jsonrpc"` header.
+8. **Cookie file race**: on startup, write the cookie before binding the port (else a client could connect to a no-auth server transiently). Mirror Core's order.
+9. **`getrawtransaction` without txindex**: only succeeds if `blockhash` is supplied or the tx is in the mempool. Error otherwise with code `-5`.
+10. **`submitblock` for an already-known block**: returns `"duplicate"` as the result string, not an error.
+11. **`submitblock` for an invalid block**: error code `-25` plus a string reason.
+12. **`getblocktemplate` long-poll**: a client sends with `longpollid: <previous_lpid>`; we hold the response until tip changes or timeout (~60s typically).
+13. **Concurrent RPC during reorg**: `cs_main` is held by validation; RPC threads wait. Some RPCs (`getblockcount`) check `cs_main` only briefly; others (`gettxoutsetinfo`) hold for a while. Document blocking RPCs.
+14. **ZMQ subscriber disconnect**: queued messages drop (PUB pattern semantics). The sequence number lets subscribers detect gaps and reconnect.
+15. **REST without `-rest`**: serve 404 on all `/rest/...` paths.
+
+## Test corpus
+
+| Source | What |
+|--------|------|
+| `bitcoin-cli` compatibility | Standard `bitcoin-cli getblockcount`, `getblockchaininfo`, `getblock <hash>`, `getrawtransaction <txid>` must succeed against the Lisp impl. |
+| `src/test/data/rpc_*.json` (if present) | Reuse for input/output format tests. |
+| Concurrent-clients regression | 20 concurrent RPC clients hitting `getblockcount` mid-reorg; no deadlock, no incorrect results. |
+| Long-poll race | Trigger `waitfornewblock` from many clients, mine a block, expect all clients to wake within the timeout. |
+| RPC diff | For every implemented method, run identical params against Core + Lisp impl, byte-compare the JSON response (modulo timestamps/uptime). |
+| ZMQ subscription | A subscriber connecting to `zmqpubhashblock` receives the next mined hash exactly once. |
+
 ## Invariants & assumptions
 
 1. **RPC results must be deterministic** given the same chain state: the same `getblock <hash>` call always returns the same bytes (modulo node-specific fields like `confirmations`).

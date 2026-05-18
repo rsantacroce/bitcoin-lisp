@@ -185,6 +185,204 @@ When the inbound connection count exceeds the limit, `CConnman` picks a connecti
 
 Pin: `CConnman::AttemptToEvictConnection`.
 
+## Algorithms (Lisp pseudocode)
+
+### V1 message framing — read loop
+
+```lisp
+(defun read-v1-message (peer)
+  "Read one P2P message from PEER's V1 stream. Returns
+   (VALUES COMMAND PAYLOAD) or signals a transport error."
+  (let* ((magic (read-bytes peer 4)))
+    (unless (equalp magic (peer-network-magic peer))
+      (error 'wrong-network :got magic :expected (peer-network-magic peer))))
+  (let* ((command (read-fixed-string peer 12 :nul-padded t))
+         (payload-len (read-le-uint32 peer))
+         (checksum (read-bytes peer 4)))
+    (when (> payload-len +max-protocol-message-length+)
+      (error 'oversized-message :len payload-len))
+    (let* ((payload (read-bytes peer payload-len))
+           (actual-checksum (subseq (sha256d payload) 0 4)))
+      (unless (equalp checksum actual-checksum)
+        (error 'bad-checksum :command command))
+      (values command payload))))
+
+(defun write-v1-message (peer command payload)
+  (write-bytes peer (peer-network-magic peer))
+  (write-fixed-string peer command 12 :nul-padded t)
+  (write-le-uint32 peer (length payload))
+  (write-bytes peer (subseq (sha256d payload) 0 4))
+  (write-bytes peer payload))
+```
+
+### V2 (BIP324) handshake
+
+```lisp
+(defun perform-v2-handshake (peer outbound-p)
+  "BIP324 v2 transport handshake. Returns a session structure with the
+   four keys derived (send-cipher, recv-cipher, send-auth, recv-auth)."
+  ;; 1) Generate ephemeral keypair.
+  (let* ((priv (random-secret-key 32))
+         (pub  (secp256k1-ec-pubkey-create priv))
+         (our-ellswift (secp256k1-ellswift-encode pub)))
+    ;; 2) Optionally send a random "garbage" prefix (1..4095 bytes) to
+    ;;    further obscure traffic patterns.
+    (let* ((garbage-len (random-integer 0 4096))
+           (garbage (random-bytes garbage-len)))
+      (write-bytes peer our-ellswift)
+      (write-bytes peer garbage)
+      ;; 3) Read peer's ellswift + garbage.
+      (let* ((their-ellswift (read-bytes peer 64))
+             ;; Decoding ellswift to a pubkey is via secp256k1_ellswift_decode.
+             (their-pubkey (secp256k1-ellswift-decode their-ellswift))
+             (shared-x (secp256k1-ecdh priv their-pubkey
+                                        :hashfn :x-only))
+             ;; HKDF: extract + expand with deterministic salts.
+             (initial-salt
+               (concatenate 'octet-vector
+                            (if outbound-p our-ellswift their-ellswift)
+                            (if outbound-p their-ellswift our-ellswift)))
+             (prk (hkdf-extract initial-salt shared-x))
+             (send-cipher-key (hkdf-expand prk "initiator_F" 32))
+             (recv-cipher-key (hkdf-expand prk "responder_F" 32))
+             (send-auth-key   (hkdf-expand prk "initiator_V" 32))
+             (recv-auth-key   (hkdf-expand prk "responder_V" 32))
+             ;; Garbage commitment: hash the garbage to prevent injection.
+             (garbage-commit  (sha256 (concatenate 'octet-vector
+                                                   garbage shared-x))))
+        (write-bytes peer garbage-commit)
+        ;; Read peer's commitment (verify it matches their garbage when we
+        ;; finally know it from the first ciphertext frame).
+        (make-v2-session :send-cipher-key send-cipher-key
+                         :recv-cipher-key recv-cipher-key
+                         :send-auth-key send-auth-key
+                         :recv-auth-key recv-auth-key
+                         ;; ...
+                         )))))
+```
+
+Note: the actual handshake details (specifically the garbage commitment, the version packet, the encoding of swap-direction-on-rekey) are subtle; refer to BIP324 directly and verify against `src/test/data/bip324_*.json` vectors.
+
+### V2 packet read/write
+
+```lisp
+(defun read-v2-packet (peer)
+  "Read one encrypted packet from a V2 session."
+  (let* ((session (peer-session peer))
+         ;; The 3-byte length is encrypted with the cipher keystream; decrypt to learn length.
+         (enc-len-bytes (read-bytes peer 3))
+         (len (chacha20-decrypt-length-bytes
+                (v2-session-recv-cipher-key session)
+                enc-len-bytes
+                (v2-session-recv-counter session))))
+    (when (> len +max-packet-length+)
+      (error 'v2-packet-oversize))
+    (let* ((ciphertext (read-bytes peer len))
+           (tag (read-bytes peer 16))
+           (plaintext (chacha20-poly1305-decrypt
+                        (v2-session-recv-auth-key session)
+                        ciphertext tag
+                        (v2-session-recv-aad session))))
+      (incf (v2-session-recv-counter session))
+      plaintext)))
+```
+
+### AddrMan bucket math
+
+```lisp
+(defun addrman-bucket-new (addr source &key (asmap nil) salt)
+  "Assign ADDR to a 'new' bucket based on ADDR's group and SOURCE's group.
+   Returns a bucket index in [0, +new-bucket-count+)."
+  (let* ((addr-group (address-group addr asmap))
+         (src-group  (address-group source asmap))
+         (h1 (sha256d (concatenate 'octet-vector
+                                   salt addr-group src-group)))
+         (h2 (uint64-from-le (subseq h1 0 8))))
+    (mod h2 +new-bucket-count+)))
+
+(defun addrman-bucket-tried (addr &key (asmap nil) salt)
+  "Tried-bucket assignment depends only on ADDR's own group."
+  (let* ((addr-group (address-group addr asmap))
+         (h (sha256d (concatenate 'octet-vector
+                                  salt
+                                  (serialize-address addr)
+                                  addr-group)))
+         (n (uint64-from-le (subseq h 0 8))))
+    (mod n +tried-bucket-count+)))
+
+(defun addrman-bucket-position (addr bucket-index salt)
+  "Within a bucket, position is determined by ADDR + bucket + salt."
+  (mod (uint64-from-le (subseq (sha256d (concatenate 'octet-vector
+                                                      salt
+                                                      (serialize-address addr)
+                                                      (uint64-to-le bucket-index)))
+                                 0 8))
+       +bucket-size+))
+```
+
+### Connection eviction selection
+
+```lisp
+(defun attempt-to-evict-connection (connman)
+  "Pick the inbound connection most worth evicting. Preserve:
+   - Recent block senders.
+   - Best latency.
+   - Network-group diversity."
+  (let* ((candidates (inbound-peers connman))
+         ;; Step 1: protect peers that recently delivered a block.
+         (after-block-protect
+           (drop-best-by candidates #'peer-last-block-time
+                         :keep +protect-peers-block+))
+         ;; Step 2: protect best 4 by min-ping-time.
+         (after-ping-protect
+           (drop-best-by after-block-protect
+                         (lambda (p) (- (peer-min-ping-time p)))
+                         :keep +protect-peers-ping+))
+         ;; Step 3: protect one representative from each network group.
+         (after-group-protect
+           (let ((per-group (make-hash-table :test 'equalp))
+                 (remaining '()))
+             (dolist (p after-ping-protect)
+               (let ((g (peer-network-group p)))
+                 (unless (gethash g per-group)
+                   (setf (gethash g per-group) t)
+                   (push p remaining))))
+             (set-difference after-ping-protect remaining))))
+    ;; Step 4: from what remains, pick by lowest "score" (combination of
+    ;; recent-block-receipt, ping time, ban score).
+    (when after-group-protect
+      (first (sort after-group-protect #'< :key #'peer-eviction-score)))))
+```
+
+## Edge cases (explicit enumeration)
+
+1. **V1 message with wrong magic bytes**: drop the connection immediately. Common cause: peer is on a different network (mainnet vs testnet).
+2. **V1 message with payload length > `MAX_PROTOCOL_MESSAGE_LENGTH`**: drop with `MaybeMisbehaving`.
+3. **V1 checksum mismatch**: drop. Usually indicates an MITM or a buggy peer.
+4. **V2 garbage prefix > 4095 bytes**: drop. Hard upper bound.
+5. **V2 ECDH shared point at infinity**: extremely unlikely but possible — drop on detection.
+6. **V2 session-key reuse across rekeys**: BIP324 specifies a deterministic rekey schedule. Don't reuse keys.
+7. **A peer connecting to itself**: detected via the `nNonce` in the `version` message. Drop, don't process VERACK.
+8. **Multiple inbound from the same IP**: throttle. Bitcoin Core allows configurable per-address limits.
+9. **Tor v3 onion addresses**: 32-byte ed25519 pubkey + 2-byte version + 1-byte checksum. AddrMan handles them as a separate network for bucket math.
+10. **I2P addresses**: 256-byte b32-encoded "destination". Bucket math treats the whole network as one group (no useful sub-grouping).
+11. **Self-IP not advertised on Tor**: privacy concern; never put our public IP in `addr_me` on a Tor connection.
+12. **`-connect=<host>` mode**: outbound-only, no DNS seeds, no peer discovery. The Lisp impl should support this; it's how dev connects to a known local Core.
+13. **Manual disconnect mid-handshake**: a peer that fails to send VERSION within ~60s is dropped.
+14. **`MAX_OUTBOUND_FULL_RELAY = 8`** outbound peers. The Lisp impl must enforce this; opening more is a DoS amplifier.
+15. **`-permissions=noban@127.0.0.1`** (etc.): per-source permission flags. Useful for trusted local connections (your own miner).
+
+## Test corpus
+
+| Source | What |
+|--------|------|
+| `src/test/data/bip324_*.json` | V2 handshake test vectors. |
+| Live regtest pair-up | Run two nodes (one Lisp, one Core) configured to `-connect` each other; assert handshake completes; assert headers/blocks flow. |
+| Wrong-network test | Try V1 connect with `mainnet` magic to a `testnet` node; expect immediate disconnect. |
+| AddrMan determinism | Given a fixed salt and the same address inputs, bucket placement is reproducible. |
+| Eviction unit test | Simulate 125 inbound, force eviction, assert the protected peers (recent block, lowest ping, unique group) survive. |
+| Property test | Round-trip a `CAddress` via `addrv2` serialize/deserialize for IPv4/IPv6/Tor/I2P/CJDNS variants. |
+
 ## Invariants & assumptions
 
 1. **`Transport` is bidirectional but `CNode` has independent send/receive buffers.** Receive parsing produces complete messages; send queue handles backpressure.
