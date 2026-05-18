@@ -257,7 +257,7 @@ Link the docs repo for cross-reference (optional):
 
 ```sh
 # Convention: docs at ~/projects/bitcoin-lisp-docs; impl at ~/projects/bitcoin-lisp.
-ls ~/projects/bitcoin-lisp-docs/.upstream-ref
+ls ~/projects/bitcoin-lisp-docs/.upstream-ref      # at the docs-repo root
 ls ~/projects/bitcoin-lisp/bitcoin-lisp.asd
 ```
 
@@ -420,10 +420,10 @@ loop works, the rest is preference.
 
 ## What's next
 
-1. Read [`README.md`](README.md) for the documentation set's scope.
-2. Read [`subsystems/00-overview.md`](subsystems/00-overview.md) for the
+1. Read [`../README.md`](../README.md) for the documentation set's scope.
+2. Read [`../subsystems/00-overview.md`](../subsystems/00-overview.md) for the
    node lifecycle and threading model.
-3. Read [`subsystems/16-kernel-ipc.md`](subsystems/16-kernel-ipc.md) for
+3. Read [`../subsystems/16-kernel-ipc.md`](../subsystems/16-kernel-ipc.md) for
    the consensus package boundary that informs the ASDF layout above.
 4. Start implementing: doc 01 (serialization) is the bottom of the
    dependency stack and the right first target. Its "Algorithms (Lisp

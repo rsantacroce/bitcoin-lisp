@@ -1,6 +1,6 @@
 # 01 — Serialization & primitives
 
-> Status: skeleton. Source pins reflect upstream SHA in `../.upstream-ref`.
+> Status: skeleton.
 
 ## Purpose
 

@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+
+# Editor / OS noise
+*~
+\#*\#
+.\#*
+*.swp
+.idea/
+.vscode/
+
+# SBCL / Lem / Quicklisp build artefacts
+*.fasl
+*.dx32fsl
+*.dx64fsl
+*.lx32fsl
+*.lx64fsl
+.cache/
+.lem/
